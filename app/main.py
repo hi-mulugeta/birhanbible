@@ -1,21 +1,42 @@
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
-from fastapi.openapi.utils import get_openapi
+from fastapi.responses import RedirectResponse
 
 from app.core.config import settings
+from app.core.logging import setup_logging
+from app.core.errors import register_exception_handlers
+from app.core.middleware import (
+    RequestIDMiddleware,
+    RequestLogMiddleware,
+    SecurityHeadersMiddleware,
+)
+from app.core.rate_limit import limiter, SLOWAPI_AVAILABLE
 from app.api.router import api_router
 
 
 def create_app() -> FastAPI:
+    setup_logging("DEBUG" if settings.DEBUG else "INFO")
+
     app = FastAPI(
         title=settings.APP_NAME,
-        version="0.1.0",
+        version="0.2.0",
         description="Catena Bible Amharic — Bible + Church Fathers commentary API",
-        docs_url="/apidocs",  # Swagger UI (auto-generated — finally!)
-        redoc_url="/redoc",  # Alternative ReDoc UI
+        docs_url="/apidocs",
+        redoc_url="/redoc",
         openapi_url="/openapi.json",
     )
+
+    # --- Rate limiter ---
+    if SLOWAPI_AVAILABLE and limiter:
+        from slowapi.middleware import SlowAPIMiddleware
+
+        app.state.limiter = limiter
+        app.add_middleware(SlowAPIMiddleware)
+
+    # --- Middleware (order matters: last-added runs first) ---
+    app.add_middleware(SecurityHeadersMiddleware)
+    app.add_middleware(RequestLogMiddleware)
+    app.add_middleware(RequestIDMiddleware)
 
     # --- CORS ---
     app.add_middleware(
@@ -24,37 +45,39 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Request-ID", "X-Total-Count", "ETag"],
     )
+
+    # --- Exception handlers ---
+    register_exception_handlers(app)
 
     # --- Routes ---
     app.include_router(api_router)
 
-    @app.get("/api/health", tags=["Health"])
+    @app.get("/api/health", tags=["Meta"])
     def health():
         return {
             "status": "ok",
             "service": "catenabible-am",
             "language": settings.DEFAULT_LANGUAGE,
+            "version": app.version,
         }
 
-    # --- Global error handler (bilingual) ---
-    @app.exception_handler(Exception)
-    async def unhandled_exception_handler(request: Request, exc: Exception):
-        # Let HTTPException bubble up normally
-        from fastapi import HTTPException
+    @app.get("/api/version", tags=["Meta"])
+    def version():
+        return {"version": app.version, "env": settings.APP_ENV}
 
-        if isinstance(exc, HTTPException):
-            return JSONResponse(
-                status_code=exc.status_code, content={"detail": exc.detail}
-            )
-        return JSONResponse(
-            status_code=500,
-            content={
-                "error_am": "የውስጥ ስህተት ተፈጥሯል",
-                "error_en": "Internal server error",
-                "detail": str(exc) if settings.DEBUG else None,
-            },
-        )
+    @app.get("/api/config", tags=["Meta"])
+    def public_config():
+        return {
+            "default_language": settings.DEFAULT_LANGUAGE,
+            "default_translation_code": settings.DEFAULT_TRANSLATION_CODE,
+            "supported_languages": ["am", "en"],
+        }
+
+    @app.get("/docs", include_in_schema=False)
+    def docs_redirect():
+        return RedirectResponse("/apidocs")
 
     return app
 
