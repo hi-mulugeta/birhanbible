@@ -10,6 +10,7 @@ from app.schemas.commentary import (
     VerseCommentariesOut,
 )
 from app.utils.amharic import to_ethiopic_numeral
+from app.models.bible import Verse, Translation
 
 router = APIRouter(prefix="/commentaries", tags=["Commentaries"])
 
@@ -88,6 +89,54 @@ def get_commentary(commentary_id: int, db: Session = Depends(get_db)):
 @router.get("/authors", response_model=list[AuthorOut])
 def list_authors(db: Session = Depends(get_db)):
     return db.query(Author).order_by(Author.name_am).all()
+
+
+from fastapi import Path
+from app.models.bible import Book
+from app.utils.book_resolver import resolve_book
+
+
+@router.get("/{book}/{chapter}/{verse}", response_model=VerseCommentariesOut)
+def get_commentaries_by_ref(
+    book: str = Path(...),
+    chapter: int = Path(..., ge=1),
+    verse: int = Path(..., ge=1),
+    page: int = Query(1, ge=1),
+    per_page: int = Query(20, ge=1, le=100),
+    author_slug: str | None = None,
+    era: str | None = None,
+    translation: str = Query("AMH1954"),
+    db: Session = Depends(get_db),
+):
+    """
+    Human-readable reference lookup:
+      /api/commentaries/matthew/1/1
+      /api/commentaries/ማቴዎስ/1/1
+    """
+    book_obj = resolve_book(db, book)
+    if not book_obj:
+        raise HTTPException(404, detail={"error_en": f"Book not found: {book}"})
+
+    trans = db.query(Translation).filter_by(code=translation).first()
+    if not trans:
+        raise HTTPException(
+            404, detail={"error_en": f"Translation not found: {translation}"}
+        )
+
+    v = (
+        db.query(Verse)
+        .filter_by(
+            book_id=book_obj.id,
+            chapter=chapter,
+            verse_number=verse,
+            translation_id=trans.id,
+        )
+        .first()
+    )
+    if not v:
+        raise HTTPException(404, detail={"error_en": "Verse not found"})
+
+    return get_commentaries_for_verse(v.id, page, per_page, author_slug, era, db)
 
 
 @router.get("/authors/{slug}", response_model=AuthorOut)
