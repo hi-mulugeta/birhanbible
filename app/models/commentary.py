@@ -54,6 +54,7 @@ class Commentary(Base):
     content_original = Column(Text)
     excerpt_am = Column(Text)
     word_count = Column(Integer)
+    is_verified = Column(Boolean, default=False, server_default="false", nullable=False)
 
     verse = relationship("Verse", back_populates="commentaries")
     author = relationship("Author")
