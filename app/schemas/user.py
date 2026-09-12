@@ -20,6 +20,7 @@ class UserOut(BaseModel):
     email: EmailStr
     username: str
     display_name_am: str | None = None
+    role: str
     preferred_language: str
     created_at: datetime
 

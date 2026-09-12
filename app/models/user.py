@@ -14,6 +14,8 @@ from sqlalchemy import (
 from sqlalchemy.orm import relationship
 from app.db.base import Base
 
+USER_ROLES = ("reader", "contributor", "admin")
+
 
 class User(Base):
     __tablename__ = "users"
@@ -23,6 +25,9 @@ class User(Base):
     username = Column(String(100), unique=True, nullable=False, index=True)
     display_name_am = Column(String(150))
     password_hash = Column(String(255), nullable=False)
+
+    role = Column(String(20), nullable=False, default="reader", server_default="reader")
+
     preferred_language = Column(String(5), default="am")
     preferred_translation_id = Column(Integer, ForeignKey("translations.id"))
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -34,6 +39,21 @@ class User(Base):
     votes = relationship(
         "CommentaryVote", back_populates="user", cascade="all, delete-orphan"
     )
+
+    __table_args__ = (
+        CheckConstraint(
+            "role IN ('reader', 'contributor', 'admin')",
+            name="ck_user_role",
+        ),
+    )
+
+    @property
+    def is_admin(self) -> bool:
+        return self.role == "admin"
+
+    @property
+    def is_contributor(self) -> bool:
+        return self.role in ("contributor", "admin")
 
 
 class Bookmark(Base):

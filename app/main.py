@@ -12,6 +12,9 @@ from app.core.middleware import (
 )
 from app.core.rate_limit import limiter, SLOWAPI_AVAILABLE
 from app.api.router import api_router
+from app.core.envelope_mw import EnvelopeMiddleware
+
+# ...
 
 
 def create_app() -> FastAPI:
@@ -34,6 +37,7 @@ def create_app() -> FastAPI:
         app.add_middleware(SlowAPIMiddleware)
 
     # --- Middleware (order matters: last-added runs first) ---
+    app.add_middleware(EnvelopeMiddleware)
     app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(RequestLogMiddleware)
     app.add_middleware(RequestIDMiddleware)
