@@ -9,6 +9,7 @@ from app.models import (  # noqa: E402,F401
     user_content,
     community,
     discovery,
+    liturgy,
 )
 
 __all__ = ["Base", "engine", "SessionLocal", "get_db"]
