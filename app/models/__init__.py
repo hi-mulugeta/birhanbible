@@ -2,6 +2,7 @@ from app.models.bible import Translation, Book, Verse
 from app.models.commentary import Author, CommentarySource, Commentary
 from app.models.user import User, Bookmark, CommentaryVote
 from app.models.audit import AuditLog
+from app.models.user_content import VerseNote, Highlight, ReadingHistory
 
 __all__ = [
     "Translation",
@@ -14,4 +15,7 @@ __all__ = [
     "User",
     "Bookmark",
     "CommentaryVote",
+    "VerseNote",
+    "Highlight",
+    "ReadingHistory",
 ]
