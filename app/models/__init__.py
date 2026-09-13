@@ -4,6 +4,7 @@ from app.models.user import User, Bookmark, CommentaryVote
 from app.models.audit import AuditLog
 from app.models.user_content import VerseNote, Highlight, ReadingHistory
 from app.models.community import VerseComment
+from app.models.discovery import CrossReference, Topic, TopicVerse, Tag, VerseTag
 
 __all__ = [
     "Translation",
@@ -20,4 +21,9 @@ __all__ = [
     "Highlight",
     "ReadingHistory",
     "VerseComment",
+    "CrossReference",
+    "Topic",
+    "TopicVerse",
+    "Tag",
+    "VerseTag",
 ]
