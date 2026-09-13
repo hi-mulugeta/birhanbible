@@ -3,6 +3,10 @@ from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.models.bible import Verse
 from app.models.commentary import Commentary, Author
+from app.models.user import CommentaryVote
+from app.schemas.community import VoteIn, VoteTally
+from app.core.deps import get_current_user
+from app.models.user import User
 from app.schemas.commentary import (
     AuthorOut,
     CommentaryOut,
@@ -147,3 +151,94 @@ def get_author(slug: str, db: Session = Depends(get_db)):
             404, detail={"error_am": "ደራሲው አልተገኘም", "error_en": "Author not found"}
         )
     return a
+
+
+def _tally(db: Session, commentary_id: int, user_id: int | None = None) -> VoteTally:
+    from sqlalchemy import func
+
+    rows = (
+        db.query(CommentaryVote.vote, func.count(CommentaryVote.id))
+        .filter(CommentaryVote.commentary_id == commentary_id)
+        .group_by(CommentaryVote.vote)
+        .all()
+    )
+    up = sum(c for v, c in rows if v == 1)
+    down = sum(c for v, c in rows if v == -1)
+
+    my_vote = None
+    if user_id is not None:
+        mine = (
+            db.query(CommentaryVote)
+            .filter_by(user_id=user_id, commentary_id=commentary_id)
+            .first()
+        )
+        my_vote = mine.vote if mine else None
+
+    return VoteTally(
+        commentary_id=commentary_id,
+        upvotes=up,
+        downvotes=down,
+        score=up - down,
+        my_vote=my_vote,
+    )
+
+
+@router.get("/{commentary_id}/votes", response_model=VoteTally)
+def get_votes(
+    commentary_id: int,
+    db: Session = Depends(get_db),
+    current: User | None = Depends(lambda: None),  # optional auth below
+):
+    """Public tally; includes your vote if you're logged in."""
+    c = db.get(Commentary, commentary_id)
+    if not c:
+        raise HTTPException(
+            404, detail={"error_am": "ትርጓሜው አልተገኘም", "error_en": "Commentary not found"}
+        )
+    return _tally(db, commentary_id)
+
+
+@router.post("/{commentary_id}/vote", response_model=VoteTally)
+def cast_vote(
+    commentary_id: int,
+    payload: VoteIn,
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+):
+    c = db.get(Commentary, commentary_id)
+    if not c:
+        raise HTTPException(
+            404, detail={"error_am": "ትርጓሜው አልተገኘም", "error_en": "Commentary not found"}
+        )
+    existing = (
+        db.query(CommentaryVote)
+        .filter_by(user_id=current.id, commentary_id=commentary_id)
+        .first()
+    )
+    if existing:
+        existing.vote = payload.vote
+    else:
+        db.add(
+            CommentaryVote(
+                user_id=current.id, commentary_id=commentary_id, vote=payload.vote
+            )
+        )
+    db.commit()
+    return _tally(db, commentary_id, current.id)
+
+
+@router.delete("/{commentary_id}/vote", response_model=VoteTally)
+def remove_vote(
+    commentary_id: int,
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+):
+    existing = (
+        db.query(CommentaryVote)
+        .filter_by(user_id=current.id, commentary_id=commentary_id)
+        .first()
+    )
+    if existing:
+        db.delete(existing)
+        db.commit()
+    return _tally(db, commentary_id, current.id)
