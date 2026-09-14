@@ -5,7 +5,14 @@ from app.models.audit import AuditLog
 from app.models.user_content import VerseNote, Highlight, ReadingHistory
 from app.models.community import VerseComment
 from app.models.discovery import CrossReference, Topic, TopicVerse, Tag, VerseTag
-from app.models.liturgy import LectionaryReading, VerseOfDay, Saint
+from app.models.liturgy import (
+    FeastDay,
+    LectionaryReading,
+    VerseOfDay,
+    Saint,
+    Prayer,
+    FeastDay,
+)
 
 __all__ = [
     "Translation",
@@ -30,4 +37,6 @@ __all__ = [
     "LectionaryReading",
     "VerseOfDay",
     "Saint",
+    "Prayer",
+    "FeastDay",
 ]

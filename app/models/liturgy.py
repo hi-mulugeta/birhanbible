@@ -109,3 +109,74 @@ class Saint(Base):
         ),
         Index("ix_saints_ethiopian_date", "ethiopian_month", "ethiopian_day"),
     )
+
+
+class Prayer(Base):
+    """
+    A traditional prayer (daily, devotional, or liturgical).
+    Kept simple: content in Amharic, optional transliteration/English,
+    a category, and an optional source attribution.
+    """
+
+    __tablename__ = "prayers"
+
+    id = Column(Integer, primary_key=True)
+    slug = Column(String(120), unique=True, nullable=False, index=True)
+    title_am = Column(String(200), nullable=False)
+    title_en = Column(String(200))
+    category = Column(
+        String(50)
+    )  # morning | evening | eucharist | marian | intercession | other
+    body_am = Column(Text, nullable=False)
+    body_transliteration = Column(Text)
+    body_en = Column(Text)
+    source_am = Column(String(200))  # e.g. "የቅዱስ ዮሐንስ አፈወርቅ ጸሎት"
+
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+    __table_args__ = (Index("ix_prayers_category", "category"),)
+
+
+class FeastDay(Base):
+    """
+    A specific feast or fast-breaking day that overrides the rules-based
+    fasting calculation (the second half of the hybrid system).
+
+    Kinds:
+      - 'feast'        → breaks the fast (e.g. Christmas, Epiphany, Easter)
+      - 'fast_start'   → starts a fast period not covered by rules
+      - 'fast_end'     → ends a fast period
+      - 'holy_day'     → significant but doesn't break the fast
+    """
+
+    __tablename__ = "feast_days"
+
+    id = Column(BigInteger, primary_key=True)
+
+    # Both representations, like lectionary_readings
+    gregorian_date = Column(Date, nullable=True, index=True)
+    ethiopian_year = Column(Integer, nullable=True)
+    ethiopian_month = Column(Integer, nullable=False)
+    ethiopian_day = Column(Integer, nullable=False)
+
+    kind = Column(
+        String(20), nullable=False
+    )  # feast | fast_start | fast_end | holy_day
+    name_am = Column(String(200), nullable=False)
+    name_en = Column(String(200))
+    description_am = Column(Text)
+
+    breaks_fast = Column(Boolean, default=False, server_default="false", nullable=False)
+
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "ethiopian_month",
+            "ethiopian_day",
+            "name_am",
+            name="uq_feast_ethiopian_name",
+        ),
+        Index("ix_feast_ethiopian_date", "ethiopian_month", "ethiopian_day"),
+        Index("ix_feast_kind", "kind"),
+    )

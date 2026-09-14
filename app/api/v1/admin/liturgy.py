@@ -3,6 +3,33 @@ from datetime import date as date_cls
 from fastapi import APIRouter, Depends, Request, Query
 from sqlalchemy.orm import Session
 
+from app.models.liturgy import (
+    LectionaryReading,
+    VerseOfDay,
+    Saint,
+    Prayer,
+    FeastDay,
+)
+from app.schemas.liturgy import (
+    LectionaryReadingCreate,
+    VerseOfDayCreate,
+    SaintCreate,
+    SaintUpdate,
+    SaintOut,
+    PrayerCreate,
+    PrayerUpdate,
+    PrayerOut,
+    FeastDayCreate,
+    FeastDayUpdate,
+    FeastDayOut,
+)
+from app.utils.ethiopian_calendar import (
+    gregorian_to_ethiopian,
+    ethiopian_to_gregorian,
+    ethiopian_month_name,
+)
+from app.utils.ethiopian_calendar import ethiopian_month_name
+
 from app.db.session import get_db
 from app.models.bible import Verse
 from app.models.liturgy import LectionaryReading, VerseOfDay, Saint
@@ -260,3 +287,236 @@ def delete_saint(saint_id: int, request: Request, db: Session = Depends(get_db))
     )
     db.commit()
     return DeleteResult(deleted=True, id=saint_id)
+
+
+# ---------- Prayers ----------
+
+
+@router.post(
+    "/prayers",
+    response_model=PrayerOut,
+    status_code=201,
+    dependencies=[Depends(require_contributor)],
+)
+def create_prayer(
+    payload: PrayerCreate, request: Request, db: Session = Depends(get_db)
+):
+    duplicate_check(
+        db,
+        Prayer,
+        "slug",
+        payload.slug,
+        "ይህ slug አስቀድሞ አለ",
+        f"Prayer slug '{payload.slug}' already exists",
+    )
+    p = Prayer(**payload.model_dump())
+    db.add(p)
+    db.flush()
+    record(
+        db,
+        user=None,
+        action="create",
+        entity="prayer",
+        entity_id=p.id,
+        before=None,
+        after={"slug": p.slug},
+        request=request,
+    )
+    db.commit()
+    db.refresh(p)
+    return PrayerOut.model_validate(p)
+
+
+@router.patch(
+    "/prayers/{prayer_id}",
+    response_model=PrayerOut,
+    dependencies=[Depends(require_contributor)],
+)
+def update_prayer(
+    prayer_id: int,
+    payload: PrayerUpdate,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    p = get_or_404(db, Prayer, prayer_id, "ጸሎቱ አልተገኘም", "Prayer not found")
+    for k, v in payload.model_dump(exclude_unset=True).items():
+        setattr(p, k, v)
+    record(
+        db,
+        user=None,
+        action="update",
+        entity="prayer",
+        entity_id=p.id,
+        before=None,
+        after=payload.model_dump(exclude_unset=True),
+        request=request,
+    )
+    db.commit()
+    db.refresh(p)
+    return PrayerOut.model_validate(p)
+
+
+@router.delete(
+    "/prayers/{prayer_id}",
+    response_model=DeleteResult,
+    dependencies=[Depends(require_contributor)],
+)
+def delete_prayer(prayer_id: int, request: Request, db: Session = Depends(get_db)):
+    p = get_or_404(db, Prayer, prayer_id, "ጸሎቱ አልተገኘም", "Prayer not found")
+    db.delete(p)
+    record(
+        db,
+        user=None,
+        action="delete",
+        entity="prayer",
+        entity_id=prayer_id,
+        before=None,
+        after=None,
+        request=request,
+    )
+    db.commit()
+    return DeleteResult(deleted=True, id=prayer_id)
+
+
+# ---------- Feast days ----------
+
+
+@router.post(
+    "/feast-days",
+    response_model=FeastDayOut,
+    status_code=201,
+    dependencies=[Depends(require_contributor)],
+)
+def create_feast_day(
+    payload: FeastDayCreate, request: Request, db: Session = Depends(get_db)
+):
+    existing = (
+        db.query(FeastDay)
+        .filter_by(
+            ethiopian_month=payload.ethiopian_month,
+            ethiopian_day=payload.ethiopian_day,
+            name_am=payload.name_am,
+        )
+        .first()
+    )
+    if existing:
+        raise err(
+            409,
+            "ይህ በዓል አስቀድሞ አለ",
+            "Feast already exists for this Ethiopian date and name",
+        )
+
+    g = payload.gregorian_date
+    if g is None:
+        # Fill in the Gregorian date for the *current* Ethiopian year
+        ty, _, _ = gregorian_to_ethiopian(date_cls.today())
+        try:
+            g = ethiopian_to_gregorian(
+                ty, payload.ethiopian_month, payload.ethiopian_day
+            )
+        except Exception:
+            g = None
+
+    f = FeastDay(
+        gregorian_date=g,
+        ethiopian_month=payload.ethiopian_month,
+        ethiopian_day=payload.ethiopian_day,
+        kind=payload.kind,
+        name_am=payload.name_am,
+        name_en=payload.name_en,
+        description_am=payload.description_am,
+        breaks_fast=payload.breaks_fast,
+    )
+    db.add(f)
+    db.flush()
+    record(
+        db,
+        user=None,
+        action="create",
+        entity="feast_day",
+        entity_id=f.id,
+        before=None,
+        after={
+            "name_am": f.name_am,
+            "ethiopian_month": f.ethiopian_month,
+            "ethiopian_day": f.ethiopian_day,
+            "kind": f.kind,
+        },
+        request=request,
+    )
+    db.commit()
+    db.refresh(f)
+    return FeastDayOut(
+        id=f.id,
+        gregorian_date=f.gregorian_date,
+        ethiopian_month=f.ethiopian_month,
+        ethiopian_day=f.ethiopian_day,
+        ethiopian_month_name=ethiopian_month_name(f.ethiopian_month),
+        kind=f.kind,
+        name_am=f.name_am,
+        name_en=f.name_en,
+        description_am=f.description_am,
+        breaks_fast=f.breaks_fast,
+    )
+
+
+@router.patch(
+    "/feast-days/{feast_id}",
+    response_model=FeastDayOut,
+    dependencies=[Depends(require_contributor)],
+)
+def update_feast_day(
+    feast_id: int,
+    payload: FeastDayUpdate,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    f = get_or_404(db, FeastDay, feast_id, "በዓሉ አልተገኘም", "Feast not found")
+    for k, v in payload.model_dump(exclude_unset=True).items():
+        setattr(f, k, v)
+    record(
+        db,
+        user=None,
+        action="update",
+        entity="feast_day",
+        entity_id=f.id,
+        before=None,
+        after=payload.model_dump(exclude_unset=True),
+        request=request,
+    )
+    db.commit()
+    db.refresh(f)
+    return FeastDayOut(
+        id=f.id,
+        gregorian_date=f.gregorian_date,
+        ethiopian_month=f.ethiopian_month,
+        ethiopian_day=f.ethiopian_day,
+        ethiopian_month_name=ethiopian_month_name(f.ethiopian_month),
+        kind=f.kind,
+        name_am=f.name_am,
+        name_en=f.name_en,
+        description_am=f.description_am,
+        breaks_fast=f.breaks_fast,
+    )
+
+
+@router.delete(
+    "/feast-days/{feast_id}",
+    response_model=DeleteResult,
+    dependencies=[Depends(require_contributor)],
+)
+def delete_feast_day(feast_id: int, request: Request, db: Session = Depends(get_db)):
+    f = get_or_404(db, FeastDay, feast_id, "በዓሉ አልተገኘም", "Feast not found")
+    db.delete(f)
+    record(
+        db,
+        user=None,
+        action="delete",
+        entity="feast_day",
+        entity_id=feast_id,
+        before=None,
+        after=None,
+        request=request,
+    )
+    db.commit()
+    return DeleteResult(deleted=True, id=feast_id)

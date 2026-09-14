@@ -2,6 +2,27 @@ import json
 from datetime import date as date_cls, datetime, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
+from app.utils.ethiopian_calendar import (
+    gregorian_to_ethiopian,
+    ethiopian_to_gregorian,
+    ethiopian_month_name,
+    is_fasting_day,
+)
+from app.models.liturgy import (
+    LectionaryReading,
+    VerseOfDay,
+    Saint,
+    Prayer,
+    FeastDay,
+)
+from app.schemas.liturgy import (
+    LectionaryReadingOut,
+    VerseOfDayOut,
+    SaintOut,
+    PrayerOut,
+    PrayerSummary,
+    FeastDayOut,
+)
 
 from app.db.session import get_db
 from app.models.bible import Book, Verse, Translation
@@ -259,3 +280,216 @@ def fasting_today():
         "is_fasting": is_fast,
         "reason_am": reason,
     }
+
+
+from app.models.liturgy import Prayer, FeastDay
+from app.schemas.liturgy import (
+    PrayerOut,
+    PrayerSummary,
+    FeastDayOut,
+)
+
+# ------------------------------------------------------------
+# Prayers
+# ------------------------------------------------------------
+
+
+@router.get("/prayers", response_model=PageResponse[PrayerSummary])
+def list_prayers(
+    page: int = Query(1, ge=1),
+    per_page: int = Query(50, ge=1, le=200),
+    category: str | None = Query(None),
+    db: Session = Depends(get_db),
+):
+    q = db.query(Prayer)
+    if category:
+        q = q.filter(Prayer.category == category)
+    total = q.count()
+    items = (
+        q.order_by(Prayer.title_am).offset((page - 1) * per_page).limit(per_page).all()
+    )
+    return PageResponse[PrayerSummary](
+        data=[PrayerSummary.model_validate(p) for p in items],
+        meta=paginate(page, per_page, total),
+    )
+
+
+@router.get("/prayers/{slug}", response_model=PrayerOut)
+def get_prayer(slug: str, db: Session = Depends(get_db)):
+    p = db.query(Prayer).filter_by(slug=slug).first()
+    if not p:
+        raise _err(404, "ጸሎቱ አልተገኘም", f"Prayer not found: {slug}")
+    return PrayerOut.model_validate(p)
+
+
+# ------------------------------------------------------------
+# Feast days + upgraded fasting
+# ------------------------------------------------------------
+
+
+def _feast_out(f: FeastDay) -> FeastDayOut:
+    return FeastDayOut(
+        id=f.id,
+        gregorian_date=f.gregorian_date,
+        ethiopian_month=f.ethiopian_month,
+        ethiopian_day=f.ethiopian_day,
+        ethiopian_month_name=ethiopian_month_name(f.ethiopian_month),
+        kind=f.kind,
+        name_am=f.name_am,
+        name_en=f.name_en,
+        description_am=f.description_am,
+        breaks_fast=f.breaks_fast,
+    )
+
+
+def _feasts_on(db: Session, d: date_cls) -> list[FeastDay]:
+    """
+    Feast rows matching a Gregorian date.
+    Matches by exact gregorian_date OR by the Ethiopian tuple of that date.
+    """
+    y, m, day = gregorian_to_ethiopian(d)
+    rows = (
+        db.query(FeastDay)
+        .filter(
+            (
+                (FeastDay.gregorian_date == d)
+                | ((FeastDay.ethiopian_month == m) & (FeastDay.ethiopian_day == day))
+            )
+        )
+        .all()
+    )
+    return rows
+
+
+@router.get("/fasting/today", response_model=dict)
+def fasting_today(db: Session = Depends(get_db)):
+    """
+    Is today a fasting day? Considers rules (Wed/Fri + seasons)
+    AND the feast table (which can break the fast).
+    """
+    today = date_cls.today()
+    is_fast, reason = is_fasting_day(today)
+    y, m, day = gregorian_to_ethiopian(today)
+    mname = ethiopian_month_name(m)
+
+    feasts = _feasts_on(db, today)
+    breaking = [f for f in feasts if f.breaks_fast]
+    fast_starts = [f for f in feasts if f.kind == "fast_start"]
+    fast_ends = [f for f in feasts if f.kind == "fast_end"]
+
+    # Apply table overrides
+    if fast_ends:
+        is_fast = False
+        reason = None
+    if fast_starts:
+        is_fast = True
+        reason = fast_starts[0].name_am
+    if breaking:
+        is_fast = False
+        reason = None
+
+    return {
+        "gregorian_date": today.isoformat(),
+        "ethiopian": {
+            "year": y,
+            "month": m,
+            "day": day,
+            "month_name": mname,
+            "display": f"{mname} {to_ethiopic_numeral(day)}, {to_ethiopic_numeral(y)} ዓ.ም.",
+        },
+        "is_fasting": is_fast,
+        "reason_am": reason,
+        "feasts_today": [_feast_out(f) for f in feasts],
+    }
+
+
+@router.get("/feasts/upcoming", response_model=list[FeastDayOut])
+def upcoming_feasts(
+    days: int = Query(30, ge=1, le=365),
+    db: Session = Depends(get_db),
+):
+    """
+    Feasts (kind='feast') within the next N days.
+    Expands each Ethiopian date to the corresponding Gregorian date
+    for the current Ethiopian year (and next, if the range crosses).
+    """
+    today = date_cls.today()
+    horizon = today + timedelta(days=days)
+    ty, tm, td = gregorian_to_ethiopian(today)
+    ny, _, _ = gregorian_to_ethiopian(horizon)
+
+    rows = (
+        db.query(FeastDay)
+        .filter(FeastDay.kind == "feast")
+        .filter(
+            (FeastDay.ethiopian_year.is_(None))
+            | (FeastDay.ethiopian_year.in_([ty, ny]))
+        )
+        .all()
+    )
+
+    out: list[FeastDayOut] = []
+    for f in rows:
+        # Compute the Gregorian date for the current Ethiopian year (and next)
+        for year in {ty, ny}:
+            try:
+                g = ethiopian_to_gregorian(year, f.ethiopian_month, f.ethiopian_day)
+            except Exception:
+                continue
+            if today <= g <= horizon:
+                out.append(_feast_out(f).model_copy(update={"gregorian_date": g}))
+                break
+
+    out.sort(key=lambda x: (x.gregorian_date or date_cls.max))
+    return out
+
+
+@router.get("/calendar/{year}", response_model=dict)
+def calendar_for_year(
+    year: int,
+    db: Session = Depends(get_db),
+):
+    """
+    Full-year calendar of feasts and fasts for a given Ethiopian year.
+    Returns each month with its feasts + a summary.
+    """
+    if not (2000 <= year <= 2100):
+        raise _err(
+            400, "ዓመቱ ከሚፈቀደው ክልል ውጪ ነው", "Year must be between 2000 and 2100 E.C."
+        )
+
+    rows = (
+        db.query(FeastDay)
+        .filter((FeastDay.ethiopian_year == year) | (FeastDay.ethiopian_year.is_(None)))
+        .order_by(FeastDay.ethiopian_month, FeastDay.ethiopian_day)
+        .all()
+    )
+
+    by_month: dict[int, list[FeastDayOut]] = {}
+    for f in rows:
+        # Compute the Gregorian date for this year
+        try:
+            g = ethiopian_to_gregorian(year, f.ethiopian_month, f.ethiopian_day)
+        except Exception:
+            g = None
+        item = _feast_out(f).model_copy(update={"gregorian_date": g})
+        by_month.setdefault(f.ethiopian_month, []).append(item)
+
+    months = []
+    for m in range(1, 14):
+        months.append(
+            {
+                "month": m,
+                "month_name": ethiopian_month_name(m),
+                "feasts": by_month.get(m, []),
+            }
+        )
+
+    return {
+        "ethiopian_year": year,
+        "gregorian_new_year": ethiopian_to_gregorian(year, 1, 1).isoformat(),
+        "months": months,
+    }
+
+
+# Also add helper import at top of file
