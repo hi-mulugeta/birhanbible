@@ -1,4 +1,23 @@
+# Local env
+.env
+.env.*
+!.env.example
+
+# Backups
+backups/
+
+# Python
 __pycache__/
 *.py[cod]
-*.pyo
-*.pyd
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+htmlcov/
+.coverage
+.coverage.*
+venv/
+.venv/
+
+# Editors
+.vscode/
+.idea/
