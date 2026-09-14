@@ -1,18 +1,25 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
+
 from app.db.session import get_db
-from app.models.bible import Verse
+from app.models.bible import Verse, Translation
 from app.models.commentary import Commentary, Author
+from app.models.user import User, CommentaryVote
 from app.schemas.commentary import (
     AuthorOut,
     CommentaryOut,
     Pagination,
     VerseCommentariesOut,
 )
+from app.schemas.community import VoteIn, VoteTally
+from app.core.deps import get_current_user
 from app.utils.amharic import to_ethiopic_numeral
-from app.models.bible import Verse, Translation
+from app.utils.book_resolver import resolve_book
 
 router = APIRouter(prefix="/commentaries", tags=["Commentaries"])
+
+
+# ---------- Verse commentaries (numeric id) ----------
 
 
 @router.get("/verse/{verse_id}", response_model=VerseCommentariesOut)
@@ -76,31 +83,14 @@ def get_commentaries_for_verse(
     }
 
 
-@router.get("/{commentary_id}", response_model=CommentaryOut)
-def get_commentary(commentary_id: int, db: Session = Depends(get_db)):
-    c = db.get(Commentary, commentary_id)
-    if not c:
-        raise HTTPException(
-            404, detail={"error_am": "ትርጓሜው አልተገኘም", "error_en": "Commentary not found"}
-        )
-    return c
-
-
-@router.get("/authors", response_model=list[AuthorOut])
-def list_authors(db: Session = Depends(get_db)):
-    return db.query(Author).order_by(Author.name_am).all()
-
-
-from fastapi import Path
-from app.models.bible import Book
-from app.utils.book_resolver import resolve_book
+# ---------- Human-readable reference ----------
 
 
 @router.get("/{book}/{chapter}/{verse}", response_model=VerseCommentariesOut)
 def get_commentaries_by_ref(
-    book: str = Path(...),
-    chapter: int = Path(..., ge=1),
-    verse: int = Path(..., ge=1),
+    book: str,
+    chapter: int,
+    verse: int,
     page: int = Query(1, ge=1),
     per_page: int = Query(20, ge=1, le=100),
     author_slug: str | None = None,
@@ -108,20 +98,13 @@ def get_commentaries_by_ref(
     translation: str = Query("AMH1954"),
     db: Session = Depends(get_db),
 ):
-    """
-    Human-readable reference lookup:
-      /api/commentaries/matthew/1/1
-      /api/commentaries/ማቴዎስ/1/1
-    """
     book_obj = resolve_book(db, book)
     if not book_obj:
         raise HTTPException(404, detail={"error_en": f"Book not found: {book}"})
 
     trans = db.query(Translation).filter_by(code=translation).first()
     if not trans:
-        raise HTTPException(
-            404, detail={"error_en": f"Translation not found: {translation}"}
-        )
+        raise HTTPException(404, detail={"error_en": "Translation not found"})
 
     v = (
         db.query(Verse)
@@ -139,11 +122,97 @@ def get_commentaries_by_ref(
     return get_commentaries_for_verse(v.id, page, per_page, author_slug, era, db)
 
 
-@router.get("/authors/{slug}", response_model=AuthorOut)
-def get_author(slug: str, db: Session = Depends(get_db)):
-    a = db.query(Author).filter_by(slug=slug).first()
-    if not a:
-        raise HTTPException(
-            404, detail={"error_am": "ደራሲው አልተገኘም", "error_en": "Author not found"}
+# ---------- Votes ----------
+
+
+def _tally(db: Session, commentary_id: int, user_id: int | None = None) -> VoteTally:
+    from sqlalchemy import func
+
+    rows = (
+        db.query(CommentaryVote.vote, func.count(CommentaryVote.id))
+        .filter(CommentaryVote.commentary_id == commentary_id)
+        .group_by(CommentaryVote.vote)
+        .all()
+    )
+    up = sum(c for v, c in rows if v == 1)
+    down = sum(c for v, c in rows if v == -1)
+    my_vote = None
+    if user_id is not None:
+        mine = (
+            db.query(CommentaryVote)
+            .filter_by(user_id=user_id, commentary_id=commentary_id)
+            .first()
         )
-    return a
+        my_vote = mine.vote if mine else None
+    return VoteTally(
+        commentary_id=commentary_id,
+        upvotes=up,
+        downvotes=down,
+        score=up - down,
+        my_vote=my_vote,
+    )
+
+
+@router.get("/{commentary_id}/votes", response_model=VoteTally)
+def get_votes(commentary_id: int, db: Session = Depends(get_db)):
+    c = db.get(Commentary, commentary_id)
+    if not c:
+        raise HTTPException(404, detail={"error_en": "Commentary not found"})
+    return _tally(db, commentary_id)
+
+
+@router.post("/{commentary_id}/vote", response_model=VoteTally)
+def cast_vote(
+    commentary_id: int,
+    payload: VoteIn,
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+):
+    c = db.get(Commentary, commentary_id)
+    if not c:
+        raise HTTPException(404, detail={"error_en": "Commentary not found"})
+    existing = (
+        db.query(CommentaryVote)
+        .filter_by(user_id=current.id, commentary_id=commentary_id)
+        .first()
+    )
+    if existing:
+        existing.vote = payload.vote
+    else:
+        db.add(
+            CommentaryVote(
+                user_id=current.id, commentary_id=commentary_id, vote=payload.vote
+            )
+        )
+    db.commit()
+    return _tally(db, commentary_id, current.id)
+
+
+@router.delete("/{commentary_id}/vote", response_model=VoteTally)
+def remove_vote(
+    commentary_id: int,
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+):
+    existing = (
+        db.query(CommentaryVote)
+        .filter_by(user_id=current.id, commentary_id=commentary_id)
+        .first()
+    )
+    if existing:
+        db.delete(existing)
+        db.commit()
+    return _tally(db, commentary_id, current.id)
+
+
+# ---------- Single commentary by numeric id (must be last) ----------
+
+
+@router.get("/{commentary_id}", response_model=CommentaryOut)
+def get_commentary(commentary_id: int, db: Session = Depends(get_db)):
+    c = db.get(Commentary, commentary_id)
+    if not c:
+        raise HTTPException(
+            404, detail={"error_am": "ትርጓሜው አልተገኘም", "error_en": "Commentary not found"}
+        )
+    return c
