@@ -1,6 +1,7 @@
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
+from prometheus_fastapi_instrumentator import Instrumentator
 
 from app.core.config import settings
 from app.core.logging import setup_logging
@@ -82,6 +83,18 @@ def create_app() -> FastAPI:
     @app.get("/docs", include_in_schema=False)
     def docs_redirect():
         return RedirectResponse("/apidocs")
+        # --- Metrics ---
+
+    Instrumentator(
+        should_group_status_codes=False,
+        should_ignore_untemplated=True,
+        should_instrument_requests_inprogress=True,
+        inprogress_labels=True,
+    ).instrument(app).expose(
+        app,
+        endpoint="/metrics",
+        include_in_schema=False,  # don't clutter apidocs
+    )
 
     return app
 
