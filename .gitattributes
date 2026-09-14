@@ -1,0 +1,28 @@
+# Default: let Git auto-detect, but be explicit for shell scripts.
+* text=auto eol=lf
+
+# Shell scripts must always use LF, on every checkout on every OS.
+*.sh text eol=lf
+*.bash text eol=lf
+
+# Dockerfile should also be LF
+Dockerfile text eol=lf
+Dockerfile.* text eol=lf
+
+# Windows-only script files (PowerShell, batch) keep CRLF
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary files — never touch
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.zip binary
+*.gz binary
