@@ -2,7 +2,7 @@
 set -e
 
 # Wait for Postgres to accept connections
-echo "⏳ Waiting for Postgres..."
+echo "? Waiting for Postgres..."
 until python -c "
 import os, sys, psycopg2
 url = os.environ.get('DATABASE_URL', '')
@@ -16,12 +16,12 @@ except Exception as e:
 " ; do
     sleep 1
 done
-echo "✅ Postgres is up"
+echo "? Postgres is up"
 
 # Run migrations
-echo "🔄 Applying migrations..."
+echo "?? Applying migrations..."
 alembic upgrade head
-echo "✅ Migrations applied"
+echo "? Migrations applied"
 
 # Hand off to CMD
 exec "$@"

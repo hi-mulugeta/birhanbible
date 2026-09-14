@@ -15,10 +15,10 @@ mkdir -p "$OUT_DIR"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 FILE="$OUT_DIR/${DB}_${STAMP}.sql.gz"
 
-echo "📦 Dumping $DB from $HOST:$PORT as $USER → $FILE"
+echo "?? Dumping $DB from $HOST:$PORT as $USER ? $FILE"
 PGPASSWORD="${POSTGRES_PASSWORD:-}" pg_dump \
     -h "$HOST" -p "$PORT" -U "$USER" -d "$DB" \
     --no-owner --no-privileges \
     | gzip > "$FILE"
 
-echo "✅ Backup written: $FILE ($(du -h "$FILE" | cut -f1))"
+echo "? Backup written: $FILE ($(du -h "$FILE" | cut -f1))"
