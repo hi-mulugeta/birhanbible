@@ -361,12 +361,15 @@ def _feasts_on(db: Session, d: date_cls) -> list[FeastDay]:
     return rows
 
 
-@router.get("/fasting/today", response_model=dict)
+@router.get("/fasting/today", response_model=dict, summary="Is today a fasting day?")
 def fasting_today(db: Session = Depends(get_db)):
     """
-    Is today a fasting day? Considers rules (Wed/Fri + seasons)
-    AND the feast table (which can break the fast).
+    Combines weekly rules (Wed/Fri), fasting seasons, and the feast-days
+    table (the "hybrid" fast/feast system).
+
+    A feast with `breaks_fast=true` overrides the fast.
     """
+
     today = date_cls.today()
     is_fast, reason = is_fasting_day(today)
     y, m, day = gregorian_to_ethiopian(today)

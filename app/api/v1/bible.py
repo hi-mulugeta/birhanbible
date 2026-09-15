@@ -31,13 +31,22 @@ def _translation_out(t: Translation) -> dict:
 # ============================================================
 
 
-@router.get("/books", response_model=dict)
+@router.get("/books", response_model=dict, summary="List Bible books")
 def list_books(
     testament: str | None = Query(None, pattern="^(OT|NT)$"),
     include_deuterocanonical: bool = True,
     db: Session = Depends(get_db),
 ):
-    """List all Bible books (with Amharic names)."""
+    """
+    List every book in the Bible canon.
+
+    **Amharic:** ሁሉንም የመጽሐፍ ቅዱስ መጻሕፍት ይዘረዝራል።
+
+    **Filters**
+    - `testament`: `OT` or `NT`
+    - `include_deuterocanonical`: hide deuterocanonical books if false
+    """
+
     q = db.query(Book)
     if testament:
         q = q.filter(Book.testament == testament)

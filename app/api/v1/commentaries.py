@@ -22,7 +22,11 @@ router = APIRouter(prefix="/commentaries", tags=["Commentaries"])
 # ---------- Verse commentaries (numeric id) ----------
 
 
-@router.get("/verse/{verse_id}", response_model=VerseCommentariesOut)
+@router.get(
+    "/verse/{verse_id}",
+    response_model=VerseCommentariesOut,
+    summary="Commentaries for a verse (by id)",
+)
 def get_commentaries_for_verse(
     verse_id: int,
     page: int = Query(1, ge=1),
@@ -31,6 +35,16 @@ def get_commentaries_for_verse(
     era: str | None = None,
     db: Session = Depends(get_db),
 ):
+    """
+    Paginated commentaries linked to a single verse.
+
+    **Filters**
+    - `author_slug`: restrict to one Father
+    - `era`: `Apostolic`, `Ante-Nicene`, `Nicene`, `Post-Nicene`
+
+    Results are ordered oldest-first so the tradition reads chronologically.
+    """
+
     verse = db.get(Verse, verse_id)
     if not verse:
         raise HTTPException(

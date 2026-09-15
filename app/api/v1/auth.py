@@ -14,8 +14,17 @@ from app.core.deps import get_current_user
 router = APIRouter(prefix="/auth", tags=["Auth"])
 
 
-@router.post("/register", response_model=TokenOut, status_code=201)
+@router.post(
+    "/register", response_model=TokenOut, status_code=201, summary="Register a new user"
+)
 def register(payload: UserRegister, db: Session = Depends(get_db)):
+    """
+    Create an account and immediately receive access + refresh tokens.
+
+    New users start with the `reader` role. To grant elevated permissions,
+    an admin runs `python -m scripts.make_admin <email> <role>`.
+    """
+
     if db.query(User).filter_by(email=payload.email).first():
         raise HTTPException(
             409,
