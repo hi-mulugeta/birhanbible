@@ -2,6 +2,7 @@ from datetime import date, datetime, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, distinct
 from sqlalchemy.orm import Session
+
 from app.core.deps import get_current_user
 from app.db.session import get_db
 
@@ -20,7 +21,6 @@ from app.schemas.user_content import (
     UserStats,
 )
 from app.schemas.envelope import PageResponse, paginate
-from app.core.deps import get_current_user
 from app.utils.book_resolver import resolve_book
 
 router = APIRouter(prefix="/users", tags=["Users"])
@@ -30,6 +30,71 @@ def _err(status: int, am: str, en: str) -> HTTPException:
     return HTTPException(
         status_code=status,
         detail={"error_am": am, "error_en": en},
+    )
+
+
+# ============================================================
+# Output helpers — embed the verse reference so the frontend
+# doesn't have to fetch it separately for each row.
+# ============================================================
+
+
+def _bookmark_out(b: Bookmark) -> dict:
+    v = b.verse
+    return {
+        "id": b.id,
+        "verse_id": b.verse_id,
+        "note_am": b.note_am,
+        "created_at": b.created_at,
+        "book_slug": v.book.slug if v and v.book else None,
+        "book_name_am": v.book.name_am if v and v.book else None,
+        "chapter": v.chapter if v else None,
+        "verse_number": v.verse_number if v else None,
+        "text_am": v.text_am if v else None,
+    }
+
+
+def _note_out(n: VerseNote) -> dict:
+    v = n.verse
+    return {
+        "id": n.id,
+        "verse_id": n.verse_id,
+        "content_am": n.content_am,
+        "color": n.color,
+        "created_at": n.created_at,
+        "updated_at": n.updated_at,
+        "book_slug": v.book.slug if v and v.book else None,
+        "book_name_am": v.book.name_am if v and v.book else None,
+        "chapter": v.chapter if v else None,
+        "verse_number": v.verse_number if v else None,
+        "text_am": v.text_am if v else None,
+    }
+
+
+def _highlight_out(h: Highlight) -> HighlightOut:
+    return HighlightOut(
+        id=h.id,
+        book_id=h.book_id,
+        book_slug=h.book.slug if h.book else None,
+        book_name_am=h.book.name_am if h.book else None,
+        chapter=h.chapter,
+        start_verse=h.start_verse,
+        end_verse=h.end_verse,
+        color=h.color,
+        created_at=h.created_at,
+    )
+
+
+def _history_out(h: ReadingHistory) -> HistoryOut:
+    return HistoryOut(
+        id=h.id,
+        book_id=h.book_id,
+        book_slug=h.book.slug if h.book else None,
+        book_name_am=h.book.name_am if h.book else None,
+        chapter=h.chapter,
+        first_seen_at=h.first_seen_at,
+        last_seen_at=h.last_seen_at,
+        visit_count=h.visit_count,
     )
 
 
@@ -45,6 +110,7 @@ def list_bookmarks(
     current: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    """Paginated bookmarks for the current user, with embedded verse refs."""
     q = db.query(Bookmark).filter(Bookmark.user_id == current.id)
     total = q.count()
     items = (
@@ -54,7 +120,7 @@ def list_bookmarks(
         .all()
     )
     return PageResponse[BookmarkOut](
-        data=[BookmarkOut.model_validate(b) for b in items],
+        data=[BookmarkOut.model_validate(_bookmark_out(b)) for b in items],
         meta=paginate(page, per_page, total),
     )
 
@@ -68,7 +134,7 @@ def get_bookmark(
     bm = db.query(Bookmark).filter_by(id=bookmark_id, user_id=current.id).first()
     if not bm:
         raise _err(404, "ምልክቱ አልተገኘም", "Bookmark not found")
-    return BookmarkOut.model_validate(bm)
+    return BookmarkOut.model_validate(_bookmark_out(bm))
 
 
 @router.post("/me/bookmarks", response_model=BookmarkOut, status_code=201)
@@ -80,6 +146,7 @@ def create_bookmark(
     verse = db.get(Verse, payload.verse_id)
     if not verse:
         raise _err(404, "ጥቅሱ አልተገኘም", "Verse not found")
+
     existing = (
         db.query(Bookmark)
         .filter_by(user_id=current.id, verse_id=payload.verse_id)
@@ -87,13 +154,14 @@ def create_bookmark(
     )
     if existing:
         raise _err(409, "ጥቅሱ አስቀድሞ ተመልክቷል", "Already bookmarked")
+
     bm = Bookmark(
         user_id=current.id, verse_id=payload.verse_id, note_am=payload.note_am
     )
     db.add(bm)
     db.commit()
     db.refresh(bm)
-    return BookmarkOut.model_validate(bm)
+    return BookmarkOut.model_validate(_bookmark_out(bm))
 
 
 @router.patch("/me/bookmarks/{bookmark_id}", response_model=BookmarkOut)
@@ -110,7 +178,7 @@ def update_bookmark(
         bm.note_am = payload["note_am"]
     db.commit()
     db.refresh(bm)
-    return BookmarkOut.model_validate(bm)
+    return BookmarkOut.model_validate(_bookmark_out(bm))
 
 
 @router.delete("/me/bookmarks/{bookmark_id}", status_code=204)
@@ -140,6 +208,7 @@ def list_notes(
     current: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    """Paginated notes for the current user, with embedded verse refs."""
     q = db.query(VerseNote).filter(VerseNote.user_id == current.id)
     if verse_id is not None:
         q = q.filter(VerseNote.verse_id == verse_id)
@@ -151,7 +220,7 @@ def list_notes(
         .all()
     )
     return PageResponse[NoteOut](
-        data=[NoteOut.model_validate(n) for n in items],
+        data=[NoteOut.model_validate(_note_out(n)) for n in items],
         meta=paginate(page, per_page, total),
     )
 
@@ -165,6 +234,7 @@ def create_note(
     verse = db.get(Verse, payload.verse_id)
     if not verse:
         raise _err(404, "ጥቅሱ አልተገኘም", "Verse not found")
+
     note = VerseNote(
         user_id=current.id,
         verse_id=payload.verse_id,
@@ -174,7 +244,7 @@ def create_note(
     db.add(note)
     db.commit()
     db.refresh(note)
-    return NoteOut.model_validate(note)
+    return NoteOut.model_validate(_note_out(note))
 
 
 @router.patch("/me/notes/{note_id}", response_model=NoteOut)
@@ -192,7 +262,7 @@ def update_note(
         setattr(note, k, v)
     db.commit()
     db.refresh(note)
-    return NoteOut.model_validate(note)
+    return NoteOut.model_validate(_note_out(note))
 
 
 @router.delete("/me/notes/{note_id}", status_code=204)
@@ -212,20 +282,6 @@ def delete_note(
 # ============================================================
 # HIGHLIGHTS
 # ============================================================
-
-
-def _highlight_out(h: Highlight) -> HighlightOut:
-    return HighlightOut(
-        id=h.id,
-        book_id=h.book_id,
-        book_slug=h.book.slug if h.book else None,
-        book_name_am=h.book.name_am if h.book else None,
-        chapter=h.chapter,
-        start_verse=h.start_verse,
-        end_verse=h.end_verse,
-        color=h.color,
-        created_at=h.created_at,
-    )
 
 
 @router.get("/me/highlights", response_model=PageResponse[HighlightOut])
@@ -261,7 +317,7 @@ def create_highlight(
     current: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Create a new highlight for the current user."""
+    """Create or update a highlight at the given coordinates."""
     book = resolve_book(db, payload.book_slug)
     if not book:
         raise _err(404, "መጽሐፉ አልተገኘም", f"Book not found: {payload.book_slug}")
@@ -307,22 +363,28 @@ def create_highlight(
     return _highlight_out(h)
 
 
+@router.delete("/me/highlights/{highlight_id}", status_code=204)
+def delete_highlight(
+    highlight_id: int,
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Delete a highlight. Returns 204 on success, 404 if not found."""
+    h = db.query(Highlight).filter_by(id=highlight_id, user_id=current.id).first()
+    if not h:
+        raise _err(
+            404,
+            "አድማሚው አልተገኘም",
+            "Highlight not found",
+        )
+    db.delete(h)
+    db.commit()
+    return None
+
+
 # ============================================================
 # READING HISTORY
 # ============================================================
-
-
-def _history_out(h: ReadingHistory) -> HistoryOut:
-    return HistoryOut(
-        id=h.id,
-        book_id=h.book_id,
-        book_slug=h.book.slug if h.book else None,
-        book_name_am=h.book.name_am if h.book else None,
-        chapter=h.chapter,
-        first_seen_at=h.first_seen_at,
-        last_seen_at=h.last_seen_at,
-        visit_count=h.visit_count,
-    )
 
 
 @router.post("/me/history", response_model=HistoryOut)
@@ -461,22 +523,3 @@ def get_stats(
         current_streak_days=current_streak,
         longest_streak_days=longest_streak,
     )
-
-
-@router.delete("/me/highlights/{highlight_id}", status_code=204)
-def delete_highlight(
-    highlight_id: int,
-    current: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """Delete a highlight. Returns 204 on success, 404 if not found."""
-    h = db.query(Highlight).filter_by(id=highlight_id, user_id=current.id).first()
-    if not h:
-        raise _err(
-            404,
-            "አድማሚው አልተገኘም",
-            "Highlight not found",
-        )
-    db.delete(h)
-    db.commit()
-    return None

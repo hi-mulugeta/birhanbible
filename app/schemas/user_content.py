@@ -24,6 +24,13 @@ class NoteOut(BaseModel):
     created_at: datetime
     updated_at: datetime
 
+    # Embedded verse reference
+    book_slug: str | None = None
+    book_name_am: str | None = None
+    chapter: int | None = None
+    verse_number: int | None = None
+    text_am: str | None = None
+
 
 # ---------- Highlights ----------
 
