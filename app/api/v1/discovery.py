@@ -154,6 +154,46 @@ def get_topic(slug: str, db: Session = Depends(get_db)):
     return t
 
 
+@router.get("/bible/{book}/{chapter}/{verse}/topics", response_model=list[TopicOut])
+def get_verse_topics(
+    book: str,
+    chapter: int,
+    verse: int,
+    translation: str = Query("AMH1954"),
+    db: Session = Depends(get_db),
+):
+    """Topics this verse belongs to (via the topic_verses join table)."""
+    b = resolve_book(db, book)
+    if not b:
+        raise _err(404, "መጽሐፉ አልተገኘም", f"Book not found: {book}")
+
+    t = db.query(Translation).filter_by(code=translation).first()
+    if not t:
+        raise _err(404, "ትርጉሙ አልተገኘም", f"Translation not found: {translation}")
+
+    v = (
+        db.query(Verse)
+        .filter_by(
+            book_id=b.id,
+            chapter=chapter,
+            verse_number=verse,
+            translation_id=t.id,
+        )
+        .first()
+    )
+    if not v:
+        raise _err(404, "ጥቅሱ አልተገኘም", "Verse not found")
+
+    rows = (
+        db.query(Topic)
+        .join(TopicVerse, TopicVerse.topic_id == Topic.id)
+        .filter(TopicVerse.verse_id == v.id)
+        .order_by(TopicVerse.rank.desc(), Topic.name_am)
+        .all()
+    )
+    return [TopicOut.model_validate(topic) for topic in rows]
+
+
 @router.get("/topics/{slug}/verses", response_model=PageResponse[TopicVerseOut])
 def get_topic_verses(
     slug: str,
