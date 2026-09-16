@@ -19,6 +19,7 @@ class AuthorOut(BaseModel):
 class CommentaryOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
     id: int
+    verse_id: int
     author: AuthorOut | None = None
     source: str | None = None
     content_am: str

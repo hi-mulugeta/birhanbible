@@ -4,16 +4,18 @@ from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.models.bible import Book, Verse, Translation
 from app.models.commentary import Commentary, Author, CommentarySource
-from app.schemas.commentary import CommentaryOut
+from app.schemas.commentary import CommentaryOut, Pagination
 from app.schemas.admin import (
     CommentaryCreate,
     CommentaryUpdate,
     CommentaryBulkCreate,
     DeleteResult,
 )
+
 from app.core.deps import require_contributor
 from app.api.v1.admin._helpers import err, get_or_404
 from app.services.audit import record, snapshot
+from app.schemas.envelope import PageResponse, paginate
 
 router = APIRouter(prefix="/commentaries", tags=["Admin · Commentaries"])
 
@@ -251,6 +253,40 @@ def update_commentary(
     db.commit()
     db.refresh(c)
     return c
+
+
+@router.get(
+    "",
+    response_model=PageResponse[CommentaryOut],
+    dependencies=[Depends(require_contributor)],
+)
+def list_commentaries(
+    page: int = Query(1, ge=1),
+    per_page: int = Query(50, ge=1, le=200),
+    author_id: int | None = Query(None),
+    source_id: int | None = Query(None),
+    is_verified: bool | None = Query(None),
+    db: Session = Depends(get_db),
+):
+    """Paginated admin view of all commentaries."""
+    q = db.query(Commentary)
+    if author_id:
+        q = q.filter(Commentary.author_id == author_id)
+    if source_id:
+        q = q.filter(Commentary.source_id == source_id)
+    if is_verified is not None:
+        q = q.filter(Commentary.is_verified.is_(is_verified))
+    total = q.count()
+    items = (
+        q.order_by(Commentary.id.desc())
+        .offset((page - 1) * per_page)
+        .limit(per_page)
+        .all()
+    )
+    return PageResponse[CommentaryOut](
+        data=[CommentaryOut.model_validate(c) for c in items],
+        meta=paginate(page, per_page, total),
+    )
 
 
 @router.delete(

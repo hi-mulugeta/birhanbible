@@ -76,30 +76,35 @@ def search(
         if mode in ("fts", "both"):
             rows = db.execute(
                 text("""
-                    SELECT id, book_id, chapter, verse_number, text_am,
-                           ts_rank(to_tsvector('simple', text_am),
-                                   plainto_tsquery('simple', :q)) AS rank
-                    FROM verses
-                    WHERE to_tsvector('simple', text_am)
-                          @@ plainto_tsquery('simple', :q)
-                    ORDER BY rank DESC
-                    LIMIT :limit
-                """),
+                SELECT v.id, v.book_id, v.chapter, v.verse_number, v.text_am,
+                       b.slug AS book_slug, b.name_am AS book_name_am,
+                       ts_rank(to_tsvector('simple', v.text_am),
+                               plainto_tsquery('simple', :q)) AS rank
+                FROM verses v
+                JOIN books b ON b.id = v.book_id
+                WHERE to_tsvector('simple', v.text_am)
+                      @@ plainto_tsquery('simple', :q)
+                ORDER BY rank DESC
+                LIMIT :limit
+            """),
                 {"q": normalized, "limit": limit},
             ).fetchall()
-            for r in rows:
-                snippet = _mark_highlights(r.text_am, terms) if highlight else r.text_am
-                results["verses"].append(
-                    {
-                        "id": r.id,
-                        "book_id": r.book_id,
-                        "chapter": r.chapter,
-                        "verse_number": r.verse_number,
-                        "verse_number_ethiopic": to_ethiopic_numeral(r.verse_number),
-                        "text_am": snippet,
-                        "match": "fts",
-                    }
-                )
+
+        for r in rows:
+            snippet = _mark_highlights(r.text_am, terms) if highlight else r.text_am
+            results["verses"].append(
+                {
+                    "id": r.id,
+                    "book_id": r.book_id,
+                    "book_slug": r.book_slug,
+                    "book_name_am": r.book_name_am,
+                    "chapter": r.chapter,
+                    "verse_number": r.verse_number,
+                    "verse_number_ethiopic": to_ethiopic_numeral(r.verse_number),
+                    "text_am": snippet,
+                    "match": "fts",
+                }
+            )
 
         if mode in ("trigram", "both") and len(results["verses"]) < limit:
             rows = db.execute(

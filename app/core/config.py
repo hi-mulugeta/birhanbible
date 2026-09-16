@@ -11,7 +11,7 @@ class Settings(BaseSettings):
 
     # Database
     DATABASE_URL: str = (
-        "postgresql+psycopg2://postgres:postgres@localhost:5432/catenabible_am"
+        "postgresql+psycopg2://postgres:Showmeariver%402030@localhost:5432/catenabible_am"
     )
 
     # JWT

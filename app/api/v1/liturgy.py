@@ -98,6 +98,7 @@ def _expand_reading(db: Session, spec: dict, translation_code: str) -> dict:
                 "verse_number": v.verse_number,
                 "verse_number_ethiopic": to_ethiopic_numeral(v.verse_number),
                 "text_am": v.text_am,
+                "commentary_count": len(v.commentaries),
             }
             for v in verses
         ],
@@ -246,6 +247,33 @@ def saints_for_date(
         .all()
     )
     return [SaintOut.model_validate(s) for s in rows]
+
+
+# app/api/v1/liturgy.py
+
+
+@router.get("/saints", response_model=PageResponse[SaintOut])
+def list_saints(
+    page: int = Query(1, ge=1),
+    per_page: int = Query(50, ge=1, le=200),
+    month: int | None = Query(None, ge=1, le=13),
+    db: Session = Depends(get_db),
+):
+    """Paginated list of all saints."""
+    q = db.query(Saint)
+    if month is not None:
+        q = q.filter(Saint.ethiopian_month == month)
+    total = q.count()
+    items = (
+        q.order_by(Saint.ethiopian_month, Saint.ethiopian_day, Saint.name_am)
+        .offset((page - 1) * per_page)
+        .limit(per_page)
+        .all()
+    )
+    return PageResponse[SaintOut](
+        data=[SaintOut.model_validate(s) for s in items],
+        meta=paginate(page, per_page, total),
+    )
 
 
 @router.get("/saints/{slug}/detail", response_model=SaintOut)
