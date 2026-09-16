@@ -1,4 +1,4 @@
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 
 
 class AuthorOut(BaseModel):
@@ -25,6 +25,20 @@ class CommentaryOut(BaseModel):
     content_am: str
     excerpt_am: str | None = None
     word_count: int | None = None
+
+    @field_validator("source", mode="before")
+    @classmethod
+    def _source_to_string(cls, v):
+        """
+        The ORM's `Commentary.source` is a CommentarySource object, but
+        the schema wants a string. Extract the Amharic title.
+        """
+        if v is None:
+            return None
+        if isinstance(v, str):
+            return v
+        title = getattr(v, "title_am", None)
+        return title if title else None
 
 
 class Pagination(BaseModel):

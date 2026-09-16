@@ -2,8 +2,9 @@ from datetime import date, datetime, timedelta
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, distinct
 from sqlalchemy.orm import Session
-
+from app.core.deps import get_current_user
 from app.db.session import get_db
+
 from app.models.user import User, Bookmark
 from app.models.bible import Book, Verse
 from app.models.user_content import VerseNote, Highlight, ReadingHistory
@@ -260,13 +261,37 @@ def create_highlight(
     current: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    """Create a new highlight for the current user."""
     book = resolve_book(db, payload.book_slug)
     if not book:
         raise _err(404, "መጽሐፉ አልተገኘም", f"Book not found: {payload.book_slug}")
+
     if payload.end_verse < payload.start_verse:
         raise _err(
-            400, "የመጨረሻው ጥቅስ ከመጀመሪያው በፊት መሆን አይችልም", "end_verse must be >= start_verse"
+            400,
+            "የመጨረሻው ጥቅስ ከመጀመሪያው በፊት መሆን አይችልም",
+            "end_verse must be >= start_verse",
         )
+
+    # Upsert: if a highlight already exists at these coordinates, update
+    # its color instead of creating a duplicate row.
+    existing = (
+        db.query(Highlight)
+        .filter_by(
+            user_id=current.id,
+            book_id=book.id,
+            chapter=payload.chapter,
+            start_verse=payload.start_verse,
+            end_verse=payload.end_verse,
+        )
+        .first()
+    )
+
+    if existing:
+        existing.color = payload.color
+        db.commit()
+        db.refresh(existing)
+        return _highlight_out(existing)
 
     h = Highlight(
         user_id=current.id,
@@ -280,20 +305,6 @@ def create_highlight(
     db.commit()
     db.refresh(h)
     return _highlight_out(h)
-
-
-@router.delete("/me/highlights/{highlight_id}", status_code=204)
-def delete_highlight(
-    highlight_id: int,
-    current: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    h = db.query(Highlight).filter_by(id=highlight_id, user_id=current.id).first()
-    if not h:
-        raise _err(404, "ምልክቱ አልተገኘም", "Highlight not found")
-    db.delete(h)
-    db.commit()
-    return None
 
 
 # ============================================================
@@ -450,3 +461,22 @@ def get_stats(
         current_streak_days=current_streak,
         longest_streak_days=longest_streak,
     )
+
+
+@router.delete("/me/highlights/{highlight_id}", status_code=204)
+def delete_highlight(
+    highlight_id: int,
+    current: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Delete a highlight. Returns 204 on success, 404 if not found."""
+    h = db.query(Highlight).filter_by(id=highlight_id, user_id=current.id).first()
+    if not h:
+        raise _err(
+            404,
+            "አድማሚው አልተገኘም",
+            "Highlight not found",
+        )
+    db.delete(h)
+    db.commit()
+    return None

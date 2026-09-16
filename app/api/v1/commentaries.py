@@ -78,6 +78,7 @@ def get_commentaries_for_verse(
         "commentaries": [
             {
                 "id": c.id,
+                "verse_id": c.verse_id,
                 "author": c.author,
                 "source": c.source.title_am if c.source else None,
                 "content_am": c.content_am,
