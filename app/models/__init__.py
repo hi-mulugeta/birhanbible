@@ -13,6 +13,7 @@ from app.models.liturgy import (
     Prayer,
     FeastDay,
 )
+from app.models.audio import ChapterAudio
 
 __all__ = [
     "Translation",
@@ -39,4 +40,5 @@ __all__ = [
     "Saint",
     "Prayer",
     "FeastDay",
+    "ChapterAudio",
 ]

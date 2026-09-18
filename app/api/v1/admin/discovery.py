@@ -3,7 +3,13 @@ from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.models.bible import Verse, Translation, Book
-from app.models.discovery import CrossReference, Topic, TopicVerse, Tag, VerseTag
+from app.models.discovery import (
+    CrossReference,
+    Topic,
+    TopicVerse,
+    Tag,
+    VerseTag,
+)
 from app.schemas.admin import DeleteResult
 from app.schemas.discovery import (
     CrossReferenceCreate,
@@ -14,6 +20,7 @@ from app.schemas.discovery import (
     VerseTagAttach,
     TagOut,
 )
+from app.schemas.envelope import PageResponse, paginate
 from app.core.deps import require_contributor
 from app.api.v1.admin._helpers import err, get_or_404, duplicate_check
 from app.services.audit import record
@@ -22,6 +29,53 @@ router = APIRouter(prefix="/discovery", tags=["Admin · Discovery"])
 
 
 # ---------- Cross-references ----------
+
+
+@router.get(
+    "/cross-references",
+    response_model=PageResponse[dict],
+    dependencies=[Depends(require_contributor)],
+)
+def list_cross_references_admin(
+    page: int = Query(1, ge=1),
+    per_page: int = Query(100, ge=1, le=200),
+    relation: str | None = Query(None),
+    db: Session = Depends(get_db),
+):
+    """Paginated admin view of all cross-references."""
+    q = db.query(CrossReference)
+    if relation:
+        q = q.filter(CrossReference.relation == relation)
+
+    total = q.count()
+    items = (
+        q.order_by(CrossReference.id.desc())
+        .offset((page - 1) * per_page)
+        .limit(per_page)
+        .all()
+    )
+
+    data = []
+    for r in items:
+        source = db.get(Verse, r.source_verse_id)
+        target = db.get(Verse, r.target_verse_id)
+        data.append(
+            {
+                "id": r.id,
+                "source_verse_id": r.source_verse_id,
+                "target_verse_id": r.target_verse_id,
+                "source_ref": _verse_ref(source),
+                "target_ref": _verse_ref(target),
+                "relation": r.relation,
+                "weight": r.weight,
+                "note_am": r.note_am,
+            }
+        )
+
+    return PageResponse[dict](
+        data=data,
+        meta=paginate(page, per_page, total),
+    )
 
 
 @router.post(
@@ -408,3 +462,15 @@ def detach_tag_from_verse(
     )
     db.commit()
     return DeleteResult(deleted=True, id=v.id)
+
+
+def _verse_ref(v: Verse | None) -> dict | None:
+    if not v:
+        return None
+    return {
+        "book_slug": v.book.slug if v.book else None,
+        "book_name_am": v.book.name_am if v.book else None,
+        "chapter": v.chapter,
+        "verse_number": v.verse_number,
+        "text_am": v.text_am,
+    }

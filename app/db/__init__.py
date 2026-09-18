@@ -10,6 +10,7 @@ from app.models import (  # noqa: E402,F401
     community,
     discovery,
     liturgy,
+    audio,
 )
 
 __all__ = ["Base", "engine", "SessionLocal", "get_db"]

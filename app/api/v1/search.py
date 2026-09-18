@@ -1,67 +1,258 @@
 """
 Amharic-aware search across verses, commentaries, and authors.
 
-Amharic has no PostgreSQL text-search config, so we use:
-  - `simple` config (whitespace tokenization) for word-level matches
-  - `pg_trgm` similarity for fuzzy/partial matches
+Three modes are supported:
 
-Both indexes exist on the `verses` and `commentaries` tables (see the
-initial migration).
+- `fts`       — Postgres full-text using the `simple` config
+- `trigram`   — pg_trgm similarity (fuzzy, handles typos)
+- `both`      — fts first, trigram as a supplement
+- `advanced`  — parses AND / OR / NOT / "phrase" / A <n> B operators
+
+Amharic has no PostgreSQL text-search config, so `simple` (whitespace
+tokenization) is used throughout. It preserves token order, which is
+enough to make phrase and proximity search work.
 """
 
-from fastapi import APIRouter, Depends, Query
+import re
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.utils.amharic import normalize_amharic, to_ethiopic_numeral
-from app.schemas.envelope import PageResponse, paginate
 
 router = APIRouter(prefix="/search", tags=["Search"])
 
 
-# ------------------------------------------------------------
+# ============================================================
 # Helpers
-# ------------------------------------------------------------
-
-
+# ============================================================
 def _mark_highlights(snippet: str, terms: list[str]) -> str:
     """Wrap each matching Amharic term in <mark>...</mark>."""
     if not snippet or not terms:
         return snippet
     out = snippet
-    # Longest first, so we don't match substrings incorrectly
     for term in sorted(terms, key=len, reverse=True):
         if not term:
             continue
-        # case-insensitive for latin, exact for Ethiopic
         out = out.replace(term, f"<mark>{term}</mark>")
     return out
 
 
 def _terms(q: str) -> list[str]:
-    """Split a query into non-empty normalized terms."""
+    """Split a query into non-empty normalized terms (>=2 chars)."""
     norm = normalize_amharic(q)
     return [t for t in norm.split() if len(t) >= 2]
 
 
-def _paged_verse_rows(rows: list[dict], page: int, per_page: int, total: int):
-    return PageResponse[dict](
-        data=rows,
-        meta=paginate(page, per_page, total),
+def _err(status: int, am: str, en: str) -> HTTPException:
+    return HTTPException(
+        status_code=status,
+        detail={"error_am": am, "error_en": en},
     )
 
 
-# ------------------------------------------------------------
-# Unified search (kept for backwards-compat)
-# ------------------------------------------------------------
+# ============================================================
+# Advanced search parser
+# ============================================================
+class AdvancedQueryError(Exception):
+    """Raised when an advanced query is malformed."""
 
 
+# Matches quoted phrases: "..." (non-greedy, no nested quotes)
+_PHRASE_RE = re.compile(r'"([^"]+)"')
+
+# Matches proximity: "term <n> term". We walk these before tokenizing.
+# n can be 1-20.
+_PROXIMITY_RE = re.compile(r"(\S+)\s*<(\d{1,2})>\s*(\S+)")
+
+# Reserved operator keywords, case-insensitive
+_OPERATORS = {"and", "or", "not"}
+
+
+def _tokenize_advanced(query: str) -> list[dict]:
+    """
+    Turn a raw advanced query into a list of tokens.
+
+    Each token is one of:
+      {"type": "term", "value": "..."}
+      {"type": "phrase", "value": "..."}      — value is the phrase body
+      {"type": "proximity", "a": "...", "b": "...", "distance": N}
+      {"type": "op", "value": "AND"|"OR"|"NOT"}
+
+    Handles:
+      - "phrase with spaces"
+      - term <3> term  (proximity)
+      - AND / OR / NOT (operators)
+      - leading '-' before a term (treated as NOT)
+    """
+    tokens: list[dict] = []
+    remaining = query.strip()
+
+    # We consume proximity and phrases from the string, replacing them
+    # with placeholders so we can tokenize the rest by whitespace.
+
+    placeholders: dict[str, dict] = {}
+    counter = 0
+
+    def _add_placeholder(token: dict) -> str:
+        nonlocal counter
+        key = f"\u0001PH{counter}\u0001"
+        counter += 1
+        placeholders[key] = token
+        return key
+
+    # 1. Extract proximity patterns first (they contain spaces)
+    def _prox_repl(match: re.Match) -> str:
+        a, dist, b = match.group(1), int(match.group(2)), match.group(3)
+        if dist < 1 or dist > 20:
+            raise AdvancedQueryError(f"Proximity distance must be 1–20, got {dist}")
+        # Skip if a or b are already placeholder-like
+        if a.startswith("\u0001") or b.startswith("\u0001"):
+            return match.group(0)
+        return _add_placeholder({"type": "proximity", "a": a, "b": b, "distance": dist})
+
+    remaining = _PROXIMITY_RE.sub(_prox_repl, remaining)
+
+    # 2. Extract quoted phrases
+    def _phrase_repl(match: re.Match) -> str:
+        body = match.group(1).strip()
+        if not body:
+            raise AdvancedQueryError("Empty phrase")
+        return _add_placeholder({"type": "phrase", "value": body})
+
+    remaining = _PHRASE_RE.sub(_phrase_repl, remaining)
+
+    # 3. Tokenize the rest by whitespace
+    for raw in remaining.split():
+        raw = raw.strip()
+        if not raw:
+            continue
+
+        # Placeholder?
+        if raw.startswith("\u0001") and raw.endswith("\u0001"):
+            tok = placeholders.get(raw)
+            if tok:
+                tokens.append(tok)
+            continue
+
+        # Operator?
+        low = raw.lower()
+        if low in _OPERATORS:
+            tokens.append({"type": "op", "value": low.upper()})
+            continue
+
+        # Leading "-" means NOT
+        if raw.startswith("-") and len(raw) > 1:
+            tokens.append({"type": "op", "value": "NOT"})
+            tokens.append({"type": "term", "value": raw[1:]})
+            continue
+
+        tokens.append({"type": "term", "value": raw})
+
+    return tokens
+
+
+def _terms_from_tokens(tokens: list[dict]) -> list[str]:
+    """Extract every literal term/phrase/proximity word for highlighting."""
+    out: list[str] = []
+    for t in tokens:
+        if t["type"] == "term":
+            out.append(t["value"])
+        elif t["type"] == "phrase":
+            out.append(t["value"])
+        elif t["type"] == "proximity":
+            out.append(t["a"])
+            out.append(t["b"])
+    return [x for x in out if len(x) >= 2]
+
+
+def _build_tsquery(tokens: list[dict]) -> str:
+    """
+    Convert tokens into a Postgres `to_tsquery('simple', ...)` string.
+
+    Rules:
+      - Adjacent terms/phrases become AND-joined.
+      - 'A B'              → 'A & B'
+      - 'A OR B'           → 'A | B'
+      - 'A NOT B'          → 'A & !B'
+      - 'NOT A'            → '!A' (leading)
+      - '"a b"'            → 'a <-> b'  (phrase, using proximity chains)
+      - 'a <3> b'          → 'a <3> b'  (explicit proximity)
+
+    Note: `simple` config keeps all characters intact, so Amharic terms
+    pass through cleanly. We only strip characters that would break
+    tsquery syntax ( `'`, `:`, `&`, `|`, `!`, `(`, `)` ).
+    """
+
+    def _clean(s: str) -> str:
+        return re.sub(r"[':&|!()]", "", s).strip()
+
+    def _render(tok: dict) -> str:
+        if tok["type"] == "term":
+            cleaned = _clean(tok["value"])
+            if not cleaned:
+                raise AdvancedQueryError("Empty search term")
+            return cleaned
+        if tok["type"] == "phrase":
+            words = [_clean(w) for w in tok["value"].split() if _clean(w)]
+            if not words:
+                raise AdvancedQueryError("Empty phrase")
+            if len(words) == 1:
+                return words[0]
+            return " <-> ".join(words)
+        if tok["type"] == "proximity":
+            a, b = _clean(tok["a"]), _clean(tok["b"])
+            if not a or not b:
+                raise AdvancedQueryError("Empty proximity term")
+            return f"{a} <{tok['distance']}> {b}"
+        raise AdvancedQueryError(f"Unknown token type: {tok['type']}")
+
+    parts: list[str] = []
+    pending_op: str | None = None  # holds AND / OR / NOT between parts
+
+    for tok in tokens:
+        if tok["type"] == "op":
+            pending_op = tok["value"]
+            continue
+
+        rendered = _render(tok)
+
+        if not parts:
+            # First part — if it's preceded by NOT, prepend !
+            if pending_op == "NOT":
+                parts.append(f"!{rendered}")
+            else:
+                parts.append(rendered)
+            pending_op = None
+            continue
+
+        # Join with the pending operator, defaulting to AND
+        op = pending_op or "AND"
+        if op == "AND":
+            parts.append(f"& {rendered}")
+        elif op == "OR":
+            parts.append(f"| {rendered}")
+        elif op == "NOT":
+            parts.append(f"& !{rendered}")
+        else:
+            raise AdvancedQueryError(f"Unexpected operator: {op}")
+        pending_op = None
+
+    if pending_op is not None:
+        raise AdvancedQueryError("Query ends with a dangling operator")
+
+    return " ".join(parts)
+
+
+# ============================================================
+# Unified search entrypoint
+# ============================================================
 @router.get("", response_model=dict)
 def search(
     q: str = Query(..., min_length=2),
     scope: str = Query("all", pattern="^(verses|commentaries|all)$"),
-    mode: str = Query("both", pattern="^(fts|trigram|both)$"),
+    mode: str = Query("both", pattern="^(fts|trigram|both|advanced)$"),
     limit: int = Query(20, ge=1, le=100),
     highlight: bool = Query(False, description="Wrap matches in <mark> tags"),
     db: Session = Depends(get_db),
@@ -71,40 +262,196 @@ def search(
     terms = _terms(q)
     results = {"verses": [], "commentaries": []}
 
+    # ============================================================
+    # Advanced mode — parse operators, run a single tsquery
+    # ============================================================
+    if mode == "advanced":
+        try:
+            tokens = _tokenize_advanced(q)
+        except AdvancedQueryError as e:
+            raise _err(400, "የፍለጋ አገላለጹ ልክ አይደለም", str(e))
+
+        if not tokens:
+            raise _err(400, "የፍለጋ ቃል ያስፈልጋል", "Empty advanced query")
+
+        try:
+            tsquery_str = _build_tsquery(tokens)
+        except AdvancedQueryError as e:
+            raise _err(400, "የፍለጋ አገላለጹ ልክ አይደለም", str(e))
+
+        # Extract literal terms for highlighting
+        hl_terms = _terms_from_tokens(tokens)
+
+        # ---------- Verses ----------
+        if scope in ("verses", "all"):
+            rows = db.execute(
+                text("""
+                    SELECT id, book_id, chapter, verse_number, text_am,
+                           ts_rank(
+                               to_tsvector('simple', text_am),
+                               to_tsquery('simple', :tsq)
+                           ) AS rank
+                    FROM verses
+                    WHERE to_tsvector('simple', text_am) @@ to_tsquery('simple', :tsq)
+                    ORDER BY rank DESC
+                    LIMIT :limit
+                """),
+                {"tsq": tsquery_str, "limit": limit},
+            ).fetchall()
+
+            for r in rows:
+                snippet = (
+                    _mark_highlights(r.text_am, hl_terms) if highlight else r.text_am
+                )
+                results["verses"].append(
+                    {
+                        "id": r.id,
+                        "book_id": r.book_id,
+                        "chapter": r.chapter,
+                        "verse_number": r.verse_number,
+                        "verse_number_ethiopic": to_ethiopic_numeral(r.verse_number),
+                        "text_am": snippet,
+                        "match": "advanced",
+                    }
+                )
+
+        # ---------- Commentaries ----------
+        if scope in ("commentaries", "all"):
+            rows = db.execute(
+                text("""
+                    SELECT c.id, c.verse_id, c.content_am, c.excerpt_am,
+                           a.name_am AS author_name_am,
+                           ts_rank(
+                               to_tsvector('simple', c.content_am),
+                               to_tsquery('simple', :tsq)
+                           ) AS rank
+                    FROM commentaries c
+                    LEFT JOIN authors a ON a.id = c.author_id
+                    WHERE to_tsvector('simple', c.content_am) @@ to_tsquery('simple', :tsq)
+                    ORDER BY rank DESC
+                    LIMIT :limit
+                """),
+                {"tsq": tsquery_str, "limit": limit},
+            ).fetchall()
+
+            for r in rows:
+                snippet = r.excerpt_am or r.content_am[:300]
+                if highlight:
+                    snippet = _mark_highlights(snippet, hl_terms)
+                results["commentaries"].append(
+                    {
+                        "id": r.id,
+                        "verse_id": r.verse_id,
+                        "excerpt_am": snippet,
+                        "author_name_am": r.author_name_am,
+                        "match": "advanced",
+                    }
+                )
+
+        # If advanced yielded nothing, run a trigram fallback
+        advanced_empty = (
+            len(results["verses"]) == 0 and len(results["commentaries"]) == 0
+        )
+        if advanced_empty:
+            # Fall back to trigram on the raw query
+            if scope in ("verses", "all"):
+                rows = db.execute(
+                    text("""
+                        SELECT id, book_id, chapter, verse_number, text_am,
+                               similarity(text_am, :q) AS sim
+                        FROM verses
+                        WHERE text_am % :q
+                        ORDER BY sim DESC
+                        LIMIT :limit
+                    """),
+                    {"q": normalized, "limit": limit},
+                ).fetchall()
+                for r in rows:
+                    snippet = (
+                        _mark_highlights(r.text_am, terms) if highlight else r.text_am
+                    )
+                    results["verses"].append(
+                        {
+                            "id": r.id,
+                            "book_id": r.book_id,
+                            "chapter": r.chapter,
+                            "verse_number": r.verse_number,
+                            "verse_number_ethiopic": to_ethiopic_numeral(
+                                r.verse_number
+                            ),
+                            "text_am": snippet,
+                            "match": "trigram_fallback",
+                        }
+                    )
+
+            if scope in ("commentaries", "all"):
+                rows = db.execute(
+                    text("""
+                        SELECT c.id, c.verse_id, c.content_am, c.excerpt_am,
+                               a.name_am AS author_name_am
+                        FROM commentaries c
+                        LEFT JOIN authors a ON a.id = c.author_id
+                        WHERE c.content_am % :q
+                        LIMIT :limit
+                    """),
+                    {"q": normalized, "limit": limit},
+                ).fetchall()
+                for r in rows:
+                    snippet = r.excerpt_am or r.content_am[:300]
+                    if highlight:
+                        snippet = _mark_highlights(snippet, terms)
+                    results["commentaries"].append(
+                        {
+                            "id": r.id,
+                            "verse_id": r.verse_id,
+                            "excerpt_am": snippet,
+                            "author_name_am": r.author_name_am,
+                            "match": "trigram_fallback",
+                        }
+                    )
+
+        return {
+            "query": q,
+            "normalized_query": normalized,
+            "mode": "advanced",
+            "tsquery": tsquery_str,
+            "results": results,
+        }
+
+    # ============================================================
+    # Legacy modes — fts / trigram / both (unchanged)
+    # ============================================================
     # ---------- Verses ----------
     if scope in ("verses", "all"):
         if mode in ("fts", "both"):
             rows = db.execute(
                 text("""
-                SELECT v.id, v.book_id, v.chapter, v.verse_number, v.text_am,
-                       b.slug AS book_slug, b.name_am AS book_name_am,
-                       ts_rank(to_tsvector('simple', v.text_am),
-                               plainto_tsquery('simple', :q)) AS rank
-                FROM verses v
-                JOIN books b ON b.id = v.book_id
-                WHERE to_tsvector('simple', v.text_am)
-                      @@ plainto_tsquery('simple', :q)
-                ORDER BY rank DESC
-                LIMIT :limit
-            """),
+                    SELECT id, book_id, chapter, verse_number, text_am,
+                           ts_rank(
+                               to_tsvector('simple', text_am),
+                               plainto_tsquery('simple', :q)
+                           ) AS rank
+                    FROM verses
+                    WHERE to_tsvector('simple', text_am)
+                          @@ plainto_tsquery('simple', :q)
+                    ORDER BY rank DESC
+                    LIMIT :limit
+                """),
                 {"q": normalized, "limit": limit},
             ).fetchall()
-
-        for r in rows:
-            snippet = _mark_highlights(r.text_am, terms) if highlight else r.text_am
-            results["verses"].append(
-                {
-                    "id": r.id,
-                    "book_id": r.book_id,
-                    "book_slug": r.book_slug,
-                    "book_name_am": r.book_name_am,
-                    "chapter": r.chapter,
-                    "verse_number": r.verse_number,
-                    "verse_number_ethiopic": to_ethiopic_numeral(r.verse_number),
-                    "text_am": snippet,
-                    "match": "fts",
-                }
-            )
+            for r in rows:
+                snippet = _mark_highlights(r.text_am, terms) if highlight else r.text_am
+                results["verses"].append(
+                    {
+                        "id": r.id,
+                        "book_id": r.book_id,
+                        "chapter": r.chapter,
+                        "verse_number": r.verse_number,
+                        "verse_number_ethiopic": to_ethiopic_numeral(r.verse_number),
+                        "text_am": snippet,
+                        "match": "fts",
+                    }
+                )
 
         if mode in ("trigram", "both") and len(results["verses"]) < limit:
             rows = db.execute(
@@ -199,327 +546,9 @@ def search(
             if not (c["id"] in seen or seen.add(c["id"]))
         ]
 
-    return {"query": q, "normalized_query": normalized, "results": results}
-
-
-# ------------------------------------------------------------
-# Scoped: verses only
-# ------------------------------------------------------------
-
-
-@router.get("/verses", response_model=PageResponse[dict])
-def search_verses(
-    q: str = Query(..., min_length=2),
-    page: int = Query(1, ge=1),
-    per_page: int = Query(20, ge=1, le=100),
-    testament: str | None = Query(None, pattern="^(OT|NT)$"),
-    book: str | None = Query(None, description="Book slug to restrict"),
-    translation: str = Query("AMH1954"),
-    highlight: bool = Query(False),
-    db: Session = Depends(get_db),
-):
-    """Search verses only, paginated."""
-    from app.utils.book_resolver import resolve_book
-    from app.models.bible import Book, Translation
-
-    normalized = normalize_amharic(q)
-    terms = _terms(q)
-
-    # Resolve filters
-    book_id = None
-    if book:
-        b = resolve_book(db, book)
-        if not b:
-            return PageResponse[dict](data=[], meta=paginate(1, per_page, 0))
-        book_id = b.id
-
-    trans = db.query(Translation).filter_by(code=translation).first()
-    trans_id = trans.id if trans else None
-
-    # Build the query with filters
-    where = ["to_tsvector('simple', v.text_am) @@ plainto_tsquery('simple', :q)"]
-    params = {"q": normalized}
-    if book_id:
-        where.append("v.book_id = :book_id")
-        params["book_id"] = book_id
-    if trans_id:
-        where.append("v.translation_id = :trans_id")
-        params["trans_id"] = trans_id
-    if testament:
-        where.append("b.testament = :testament")
-        params["testament"] = testament
-
-    where_sql = " AND ".join(where)
-
-    count_sql = f"""
-        SELECT COUNT(*) FROM verses v
-        JOIN books b ON b.id = v.book_id
-        WHERE {where_sql}
-    """
-    total = db.execute(text(count_sql), params).scalar() or 0
-
-    offset = (page - 1) * per_page
-    params["limit"] = per_page
-    params["offset"] = offset
-
-    sql = f"""
-        SELECT v.id, v.book_id, v.chapter, v.verse_number, v.text_am,
-               b.slug AS book_slug, b.name_am AS book_name_am,
-               ts_rank(to_tsvector('simple', v.text_am),
-                       plainto_tsquery('simple', :q)) AS rank
-        FROM verses v
-        JOIN books b ON b.id = v.book_id
-        WHERE {where_sql}
-        ORDER BY rank DESC, v.book_id, v.chapter, v.verse_number
-        LIMIT :limit OFFSET :offset
-    """
-    rows = db.execute(text(sql), params).fetchall()
-
-    data = []
-    for r in rows:
-        snippet = _mark_highlights(r.text_am, terms) if highlight else r.text_am
-        data.append(
-            {
-                "id": r.id,
-                "book_slug": r.book_slug,
-                "book_name_am": r.book_name_am,
-                "chapter": r.chapter,
-                "verse_number": r.verse_number,
-                "verse_number_ethiopic": to_ethiopic_numeral(r.verse_number),
-                "text_am": snippet,
-            }
-        )
-
-    return PageResponse[dict](data=data, meta=paginate(page, per_page, total))
-
-
-# ------------------------------------------------------------
-# Scoped: commentaries only
-# ------------------------------------------------------------
-
-
-@router.get("/commentaries", response_model=PageResponse[dict])
-def search_commentaries(
-    q: str = Query(..., min_length=2),
-    page: int = Query(1, ge=1),
-    per_page: int = Query(20, ge=1, le=100),
-    author_slug: str | None = Query(None),
-    era: str | None = Query(None),
-    highlight: bool = Query(False),
-    db: Session = Depends(get_db),
-):
-    """Search commentaries only, paginated."""
-    normalized = normalize_amharic(q)
-    terms = _terms(q)
-
-    where = ["to_tsvector('simple', c.content_am) @@ plainto_tsquery('simple', :q)"]
-    params = {"q": normalized}
-    if author_slug:
-        where.append("a.slug = :author_slug")
-        params["author_slug"] = author_slug
-    if era:
-        where.append("a.era = :era")
-        params["era"] = era
-
-    where_sql = " AND ".join(where)
-
-    count_sql = f"""
-        SELECT COUNT(*) FROM commentaries c
-        LEFT JOIN authors a ON a.id = c.author_id
-        WHERE {where_sql}
-    """
-    total = db.execute(text(count_sql), params).scalar() or 0
-
-    params["limit"] = per_page
-    params["offset"] = (page - 1) * per_page
-
-    sql = f"""
-        SELECT c.id, c.verse_id, c.content_am, c.excerpt_am,
-               a.slug AS author_slug, a.name_am AS author_name_am,
-               ts_rank(to_tsvector('simple', c.content_am),
-                       plainto_tsquery('simple', :q)) AS rank
-        FROM commentaries c
-        LEFT JOIN authors a ON a.id = c.author_id
-        WHERE {where_sql}
-        ORDER BY rank DESC, c.id
-        LIMIT :limit OFFSET :offset
-    """
-    rows = db.execute(text(sql), params).fetchall()
-
-    data = []
-    for r in rows:
-        snippet = r.excerpt_am or r.content_am[:300]
-        if highlight:
-            snippet = _mark_highlights(snippet, terms)
-        data.append(
-            {
-                "id": r.id,
-                "verse_id": r.verse_id,
-                "author_slug": r.author_slug,
-                "author_name_am": r.author_name_am,
-                "excerpt_am": snippet,
-            }
-        )
-
-    return PageResponse[dict](data=data, meta=paginate(page, per_page, total))
-
-
-# ------------------------------------------------------------
-# Scoped: authors only
-# ------------------------------------------------------------
-
-
-@router.get("/authors", response_model=PageResponse[dict])
-def search_authors(
-    q: str = Query(..., min_length=2),
-    page: int = Query(1, ge=1),
-    per_page: int = Query(20, ge=1, le=100),
-    db: Session = Depends(get_db),
-):
-    """Search authors by name (Amharic, English, or slug)."""
-    like = f"%{q}%"
-    base = (
-        "FROM authors "
-        "WHERE name_am ILIKE :like "
-        "   OR name_en ILIKE :like "
-        "   OR slug ILIKE :like"
-    )
-    total = db.execute(text(f"SELECT COUNT(*) {base}"), {"like": like}).scalar() or 0
-
-    rows = db.execute(
-        text(f"""
-            SELECT id, slug, name_am, name_en, era,
-                   birth_year, death_year, ethiopian_venerated
-            {base}
-            ORDER BY name_am
-            LIMIT :limit OFFSET :offset
-        """),
-        {"like": like, "limit": per_page, "offset": (page - 1) * per_page},
-    ).fetchall()
-
-    data = [
-        {
-            "id": r.id,
-            "slug": r.slug,
-            "name_am": r.name_am,
-            "name_en": r.name_en,
-            "era": r.era,
-            "birth_year": r.birth_year,
-            "death_year": r.death_year,
-            "ethiopian_venerated": r.ethiopian_venerated,
-        }
-        for r in rows
-    ]
-    return PageResponse[dict](data=data, meta=paginate(page, per_page, total))
-
-
-# ------------------------------------------------------------
-# Autocomplete
-# ------------------------------------------------------------
-
-
-@router.get("/suggest", response_model=dict)
-def suggest(
-    q: str = Query(..., min_length=1, max_length=50),
-    limit: int = Query(8, ge=1, le=20),
-    db: Session = Depends(get_db),
-):
-    """
-    Fast prefix/substring autocomplete across books, topics, tags, authors.
-    Returns a merged list of suggestions with `type` to distinguish them.
-    """
-    like = f"%{q}%"
-    out: list[dict] = []
-
-    # Books (slug, name_am, name_en)
-    rows = db.execute(
-        text("""
-            SELECT id, slug, name_am, name_en
-            FROM books
-            WHERE name_am ILIKE :like
-               OR name_en ILIKE :like
-               OR slug ILIKE :like
-            ORDER BY position
-            LIMIT :limit
-        """),
-        {"like": like, "limit": limit},
-    ).fetchall()
-    for r in rows:
-        out.append(
-            {
-                "type": "book",
-                "id": r.id,
-                "slug": r.slug,
-                "label_am": r.name_am,
-                "label_en": r.name_en,
-            }
-        )
-
-    # Topics
-    rows = db.execute(
-        text("""
-            SELECT id, slug, name_am, name_en
-            FROM topics
-            WHERE name_am ILIKE :like OR name_en ILIKE :like OR slug ILIKE :like
-            ORDER BY name_am
-            LIMIT :limit
-        """),
-        {"like": like, "limit": limit},
-    ).fetchall()
-    for r in rows:
-        out.append(
-            {
-                "type": "topic",
-                "id": r.id,
-                "slug": r.slug,
-                "label_am": r.name_am,
-                "label_en": r.name_en,
-            }
-        )
-
-    # Tags
-    rows = db.execute(
-        text("""
-            SELECT id, slug, name_am, name_en
-            FROM tags
-            WHERE name_am ILIKE :like OR name_en ILIKE :like OR slug ILIKE :like
-            ORDER BY name_am
-            LIMIT :limit
-        """),
-        {"like": like, "limit": limit},
-    ).fetchall()
-    for r in rows:
-        out.append(
-            {
-                "type": "tag",
-                "id": r.id,
-                "slug": r.slug,
-                "label_am": r.name_am,
-                "label_en": r.name_en,
-            }
-        )
-
-    # Authors
-    rows = db.execute(
-        text("""
-            SELECT id, slug, name_am, name_en
-            FROM authors
-            WHERE name_am ILIKE :like OR name_en ILIKE :like OR slug ILIKE :like
-            ORDER BY name_am
-            LIMIT :limit
-        """),
-        {"like": like, "limit": limit},
-    ).fetchall()
-    for r in rows:
-        out.append(
-            {
-                "type": "author",
-                "id": r.id,
-                "slug": r.slug,
-                "label_am": r.name_am,
-                "label_en": r.name_en,
-            }
-        )
-
-    # Cap overall result
-    return {"query": q, "suggestions": out[: limit * 2]}
+    return {
+        "query": q,
+        "normalized_query": normalized,
+        "mode": mode,
+        "results": results,
+    }

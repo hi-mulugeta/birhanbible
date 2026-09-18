@@ -1,11 +1,17 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import func, distinct
 from sqlalchemy.orm import Session
-from sqlalchemy import func
 
 from app.db.session import get_db
 from app.models.bible import Book, Verse, Translation
 from app.models.commentary import Commentary
-from app.models.discovery import CrossReference, Topic, TopicVerse, Tag, VerseTag
+from app.models.discovery import (
+    CrossReference,
+    Topic,
+    TopicVerse,
+    Tag,
+    VerseTag,
+)
 from app.schemas.discovery import (
     CrossReferenceOut,
     TopicOut,
@@ -13,6 +19,7 @@ from app.schemas.discovery import (
     TagOut,
     VerseTagOut,
 )
+from app.core.deps import require_contributor
 from app.schemas.envelope import PageResponse, paginate
 from app.utils.book_resolver import resolve_book
 from app.utils.amharic import to_ethiopic_numeral
@@ -24,21 +31,56 @@ def _err(status: int, am: str, en: str) -> HTTPException:
     return HTTPException(status_code=status, detail={"error_am": am, "error_en": en})
 
 
-def _verse_ref(verse: Verse) -> dict:
-    return {
-        "verse_id": verse.id,
-        "book_slug": verse.book.slug if verse.book else None,
-        "book_name_am": verse.book.name_am if verse.book else None,
-        "chapter": verse.chapter,
-        "verse_number": verse.verse_number,
-        "verse_number_ethiopic": to_ethiopic_numeral(verse.verse_number),
-        "text_am": verse.text_am,
-    }
-
-
 # ============================================================
 # CROSS-REFERENCES
 # ============================================================
+
+
+@router.get(
+    "/cross-references",
+    response_model=PageResponse[dict],
+    dependencies=[Depends(require_contributor)],
+)
+def list_cross_references_admin(
+    page: int = Query(1, ge=1),
+    per_page: int = Query(100, ge=1, le=200),
+    relation: str | None = Query(None),
+    db: Session = Depends(get_db),
+):
+    """Paginated admin view of all cross-references."""
+    q = db.query(CrossReference)
+    if relation:
+        q = q.filter(CrossReference.relation == relation)
+
+    total = q.count()
+    items = (
+        q.order_by(CrossReference.id.desc())
+        .offset((page - 1) * per_page)
+        .limit(per_page)
+        .all()
+    )
+
+    data = []
+    for r in items:
+        source = db.get(Verse, r.source_verse_id)
+        target = db.get(Verse, r.target_verse_id)
+        data.append(
+            {
+                "id": r.id,
+                "source_verse_id": r.source_verse_id,
+                "target_verse_id": r.target_verse_id,
+                "source_ref": _verse_ref(source),
+                "target_ref": _verse_ref(target),
+                "relation": r.relation,
+                "weight": r.weight,
+                "note_am": r.note_am,
+            }
+        )
+
+    return PageResponse[dict](
+        data=data,
+        meta=paginate(page, per_page, total),
+    )
 
 
 @router.get(
@@ -205,6 +247,7 @@ def get_topic_verses(
     t = db.query(Topic).filter_by(slug=slug).first()
     if not t:
         raise _err(404, "ርዕሱ አልተገኘም", f"Topic not found: {slug}")
+
     tr = db.query(Translation).filter_by(code=translation).first()
     if not tr:
         raise _err(404, "ትርጉሙ አልተገኘም", f"Translation not found: {translation}")
@@ -224,8 +267,10 @@ def get_topic_verses(
 
     data = []
     for tv in rows:
-        v = tv.verse
+        v = db.get(Verse, tv.verse_id)
         ref = _verse_ref(v)
+        if not ref:
+            continue
         data.append(TopicVerseOut(rank=tv.rank, **ref))
 
     return PageResponse[TopicVerseOut](
@@ -332,3 +377,16 @@ def get_verse_tags(
         .all()
     )
     return [TagOut.model_validate(t) for t in rows]
+
+
+def _verse_ref(v: Verse | None) -> dict | None:
+    if not v:
+        return None
+    return {
+        "verse_id": v.id,
+        "book_slug": v.book.slug if v.book else None,
+        "book_name_am": v.book.name_am if v.book else None,
+        "chapter": v.chapter,
+        "verse_number": v.verse_number,
+        "text_am": v.text_am,
+    }
