@@ -21,9 +21,7 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_EXPIRE_DAYS: int = 30
 
     # CORS
-    CORS_ORIGINS: str = (
-        "http://localhost:5173,http://127.0.0.1:5173,https://catena-bible-amharic.vercel.app/"
-    )
+    CORS_ORIGINS: str = "https://catena-bible-amharic.vercel.app"
 
     # Cache
     CACHE_BACKEND: str = "memory"  # "memory" or "redis"
