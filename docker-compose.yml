@@ -51,7 +51,7 @@ services:
         condition: service_healthy
     environment:
       # Point at the compose service names, not localhost
-      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-catenabible_am}
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD_URLENCODED:-postgres}@db:5432/${POSTGRES_DB:-catenabible_am}
       REDIS_URL: redis://redis:6379/0
       CACHE_BACKEND: redis
       APP_ENV: production
