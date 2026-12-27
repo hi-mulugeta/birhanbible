@@ -148,7 +148,7 @@ def test_visitor_message_persists_before_forwarding(chat_client, monkeypatch):
     sid = client.post("/api/session").json()["data"]["session_id"]
     persisted_before_forward = {}
 
-    def fake_send(session_id, text, email=None):
+    def fake_send(session_id, text, email=None, **_kwargs):
         with SessionLocal() as check_db:
             msgs = (
                 check_db.query(ChatMessage)
@@ -282,3 +282,164 @@ def test_telegram_webhook_reply_routing_and_idempotency(chat_client, monkeypatch
         ("operator", "Welcome! Edited reply."),
         ("operator", "Follow-up reply"),
     ]
+
+
+def test_telegram_entities_to_markdown_utf16_and_scripture():
+    from app.services.telegram import (
+        extract_reply_session_id,
+        format_visitor_telegram_html,
+        telegram_entities_to_markdown,
+    )
+
+    # Emoji before bold/blockquote checks UTF-16 surrogate offset accuracy
+    text = "✝️ Peace:\nBlessed are the poor\nRead more"
+    # "✝️" is 2 UTF-16 units (U+271D + U+FE0F), " Peace:" = 7 -> "Blessed..." starts at 10
+    quote_offset = len("✝️ Peace:\n".encode("utf-16-le")) // 2
+    quote_len = len("Blessed are the poor".encode("utf-16-le")) // 2
+    bold_offset = len("✝️ ".encode("utf-16-le")) // 2
+    bold_len = len("Peace".encode("utf-16-le")) // 2
+    link_offset = len("✝️ Peace:\nBlessed are the poor\n".encode("utf-16-le")) // 2
+    link_len = len("Read more".encode("utf-16-le")) // 2
+
+    md = telegram_entities_to_markdown(
+        text,
+        [
+            {"type": "bold", "offset": bold_offset, "length": bold_len},
+            {"type": "blockquote", "offset": quote_offset, "length": quote_len},
+            {
+                "type": "text_link",
+                "offset": link_offset,
+                "length": link_len,
+                "url": "https://catena-bible-amharic.vercel.app/reader/matthew/5",
+            },
+        ],
+    )
+    assert "**Peace**" in md
+    assert "> Blessed are the poor" in md
+    assert "[Read more](https://catena-bible-amharic.vercel.app/reader/matthew/5)" in md
+
+    # Dangerous javascript: links are ignored
+    unsafe = telegram_entities_to_markdown(
+        "click", [{"type": "text_link", "offset": 0, "length": 5, "url": "javascript:alert(1)"}]
+    )
+    assert unsafe == "click"
+
+    # New HTML message format still extracts session_id when Telegram strips tags
+    sid = uuid.uuid4()
+    html_msg = format_visitor_telegram_html(
+        sid,
+        "What does <this> mean?",
+        context_ref="ማቴዎስ 5:3",
+        context_quote="በመንፈስ ድሆች የሆኑ ብፁዓን ናቸው",
+        page_url="https://catena-bible-amharic.vercel.app/reader/matthew/5?verse=3",
+    )
+    assert "&lt;this&gt;" in html_msg
+    assert "<blockquote>" in html_msg
+    assert extract_reply_session_id(f"New Visitor Message\nSession: {sid}") == sid
+
+
+def test_webhook_preserves_rich_text_and_handles_commands(chat_client, monkeypatch):
+    client, _ = chat_client
+    sent_html = []
+    reacted = []
+    monkeypatch.setattr(settings, "TELEGRAM_CHAT_ID", "8872462585")
+    monkeypatch.setattr(settings, "TELEGRAM_WEBHOOK_SECRET", "")
+    monkeypatch.setattr(chat_module, "send_visitor_message", lambda *a, **k: 701)
+    monkeypatch.setattr(
+        chat_module,
+        "send_telegram_html",
+        lambda chat_id, text, reply_to_message_id=None, **kw: sent_html.append((chat_id, text)) or 888,
+    )
+    monkeypatch.setattr(
+        chat_module,
+        "react_to_telegram_message",
+        lambda chat_id, msg_id, emoji="👍": reacted.append((chat_id, msg_id, emoji)) or True,
+    )
+
+    sid = client.post("/api/session").json()["data"]["session_id"]
+
+    # Visitor sends a message with attached verse context
+    v_resp = client.post(
+        "/api/chat/message",
+        json={
+            "session_id": sid,
+            "text": "Can you explain this?",
+            "context_ref": "ማቴዎስ 5:3",
+            "context_quote": "በመንፈስ ድሆች የሆኑ ብፁዓን ናቸው",
+        },
+    )
+    assert v_resp.status_code == 201
+    assert "> **ማቴዎስ 5:3**" in v_resp.json()["data"]["message"]["text"]
+
+    # Operator replies using Telegram formatting (bold + blockquote)
+    reply_text = "Matthew 5:3\nBlessed are the poor in spirit"
+    quote_off = len("Matthew 5:3\n".encode("utf-16-le")) // 2
+    quote_len = len("Blessed are the poor in spirit".encode("utf-16-le")) // 2
+    w_resp = client.post(
+        "/api/telegram/webhook",
+        json={
+            "message": {
+                "message_id": 702,
+                "chat": {"id": 8872462585},
+                "from": {"is_bot": False},
+                "reply_to_message": {"message_id": 701, "text": f"Session: {sid}"},
+                "text": reply_text,
+                "entities": [
+                    {"type": "bold", "offset": 0, "length": 11},
+                    {"type": "blockquote", "offset": quote_off, "length": quote_len},
+                ],
+            }
+        },
+    )
+    assert w_resp.status_code == 200
+    saved = w_resp.json()["data"]["message"]["text"]
+    assert "**Matthew 5:3**" in saved
+    assert "> Blessed are the poor in spirit" in saved
+    assert reacted == [("8872462585", 702, "👍")]
+
+    # /help & /sessions commands work cleanly
+    h_resp = client.post(
+        "/api/telegram/webhook",
+        json={
+            "message": {
+                "message_id": 703,
+                "chat": {"id": 8872462585},
+                "from": {"is_bot": False},
+                "text": "/help",
+            }
+        },
+    )
+    assert h_resp.status_code == 200
+    assert h_resp.json()["data"]["reason"] == "command:/help"
+    assert "/daily" in sent_html[-1][1]
+    assert "/sessions" in sent_html[-1][1]
+
+    s_resp = client.post(
+        "/api/telegram/webhook",
+        json={
+            "message": {
+                "message_id": 704,
+                "chat": {"id": 8872462585},
+                "from": {"is_bot": False},
+                "text": "/sessions",
+            }
+        },
+    )
+    assert s_resp.status_code == 200
+    assert sid in sent_html[-1][1]
+
+    # Non-operator /help works without exposing operator console
+    p_resp = client.post(
+        "/api/telegram/webhook",
+        json={
+            "message": {
+                "message_id": 705,
+                "chat": {"id": 999999},
+                "from": {"is_bot": False},
+                "text": "/help",
+            }
+        },
+    )
+    assert p_resp.status_code == 200
+    assert "/daily" in sent_html[-1][1]
+    assert "/sessions" not in sent_html[-1][1]

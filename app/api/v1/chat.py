@@ -20,9 +20,16 @@ from app.schemas.chat import (
     VisitorMessageOut,
 )
 from app.services.telegram import (
+    build_daily_verse_html,
+    build_help_html,
+    build_lookup_html,
+    build_recent_sessions_html,
     extract_reply_session_id,
     parse_reply_command,
+    react_to_telegram_message,
+    send_telegram_html,
     send_visitor_message,
+    telegram_entities_to_markdown,
     verify_webhook_secret,
 )
 
@@ -137,6 +144,29 @@ def list_session_messages(
     )
 
 
+def _compose_visitor_persisted_text(
+    text: str,
+    context_ref: str | None = None,
+    context_quote: str | None = None,
+) -> str:
+    """Include attached Scripture context as a clean blockquote inside persisted text."""
+    ref = context_ref.strip() if isinstance(context_ref, str) and context_ref.strip() else None
+    quote = (
+        context_quote.strip()
+        if isinstance(context_quote, str) and context_quote.strip()
+        else None
+    )
+    if not ref and not quote:
+        return text
+    header_lines: list[str] = []
+    if ref:
+        header_lines.append(f"> **{ref}**")
+    if quote:
+        for line in quote.splitlines():
+            header_lines.append(f"> {line}")
+    return "\n".join(header_lines) + "\n\n" + text
+
+
 @router.post("/chat/message", response_model=VisitorMessageOut, status_code=201)
 def receive_visitor_message(
     payload: VisitorMessageCreate,
@@ -153,6 +183,12 @@ def receive_visitor_message(
             "Message text cannot be empty",
         )
 
+    persisted_text = _compose_visitor_persisted_text(
+        clean_text,
+        context_ref=payload.context_ref,
+        context_quote=payload.context_quote,
+    )
+
     now = _utcnow()
     session, _ = _get_or_create_session(db, sid, email=payload.email)
     session.last_visitor_message_at = now
@@ -160,7 +196,7 @@ def receive_visitor_message(
     msg = ChatMessage(
         session_id=sid,
         direction="visitor",
-        text=clean_text,
+        text=persisted_text,
         source="visitor",
         created_at=now,
         retracted=False,
@@ -170,7 +206,14 @@ def receive_visitor_message(
     db.commit()
     db.refresh(msg)
 
-    tg_msg_id = send_visitor_message(sid, clean_text, email=session.email)
+    tg_msg_id = send_visitor_message(
+        sid,
+        clean_text,
+        email=session.email,
+        context_ref=payload.context_ref,
+        context_quote=payload.context_quote,
+        page_url=payload.page_url,
+    )
     forwarded = tg_msg_id is not None
     if forwarded:
         msg.telegram_message_id = tg_msg_id
@@ -192,8 +235,9 @@ def _resolve_operator_target(
     db: Session,
     tg_msg: dict[str, Any],
     raw_text: str,
-) -> tuple[uuid.UUID | None, str]:
-    """Resolve target session_id and cleaned operator reply text."""
+) -> tuple[uuid.UUID | None, str, bool]:
+    """Resolve target session_id, rich Markdown reply text, and whether `/reply` was used."""
+    entities = tg_msg.get("entities")
     reply_to = tg_msg.get("reply_to_message") or {}
     reply_msg_id = reply_to.get("message_id")
     if isinstance(reply_msg_id, int):
@@ -203,18 +247,52 @@ def _resolve_operator_target(
             .first()
         )
         if original is not None:
-            return original.session_id, raw_text
+            return (
+                original.session_id,
+                telegram_entities_to_markdown(raw_text, entities),
+                False,
+            )
 
     replied_text = reply_to.get("text") or reply_to.get("caption")
     tagged_sid = extract_reply_session_id(replied_text)
     if tagged_sid is not None:
-        return tagged_sid, raw_text
+        return (
+            tagged_sid,
+            telegram_entities_to_markdown(raw_text, entities),
+            False,
+        )
 
-    cmd_sid, cmd_text = parse_reply_command(raw_text)
+    cmd_sid, cmd_text = parse_reply_command(raw_text, entities)
     if cmd_sid is not None:
-        return cmd_sid, cmd_text
+        return cmd_sid, cmd_text, True
 
-    return None, raw_text
+    return None, telegram_entities_to_markdown(raw_text, entities), False
+
+
+def _handle_bot_command(
+    db: Session,
+    chat_id: str,
+    msg_id: int | None,
+    raw_text: str,
+    is_operator: bool,
+) -> str | None:
+    """Handle Telegram slash commands; returns command name if handled."""
+    first, _, rest = raw_text.partition(" ")
+    cmd = first.split("@", 1)[0].lower()
+
+    if cmd in ("/start", "/help"):
+        send_telegram_html(chat_id, build_help_html(is_operator), reply_to_message_id=msg_id)
+        return cmd
+    if cmd in ("/daily", "/today"):
+        send_telegram_html(chat_id, build_daily_verse_html(db), reply_to_message_id=msg_id)
+        return cmd
+    if cmd in ("/lookup", "/verse"):
+        send_telegram_html(chat_id, build_lookup_html(db, rest), reply_to_message_id=msg_id)
+        return cmd
+    if cmd == "/sessions" and is_operator:
+        send_telegram_html(chat_id, build_recent_sessions_html(db), reply_to_message_id=msg_id)
+        return cmd
+    return None
 
 
 @router.post("/telegram/webhook", response_model=TelegramWebhookOut)
@@ -223,7 +301,7 @@ def receive_telegram_reply(
     x_telegram_bot_api_secret_token: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ):
-    """Handle incoming Telegram webhook updates and persist operator replies."""
+    """Handle incoming Telegram webhook updates, Bible commands, and operator replies."""
     if not verify_webhook_secret(x_telegram_bot_api_secret_token):
         raise _err(
             403,
@@ -241,31 +319,40 @@ def receive_telegram_reply(
     if sender.get("is_bot"):
         return TelegramWebhookOut(ok=True, ignored=True, reason="bot_message")
 
-    expected_chat_id = settings.TELEGRAM_CHAT_ID.strip()
-    incoming_chat_id = str((tg_msg.get("chat") or {}).get("id", ""))
-    if expected_chat_id and incoming_chat_id != expected_chat_id:
-        return TelegramWebhookOut(ok=True, ignored=True, reason="chat_mismatch")
-
     raw_text = (tg_msg.get("text") or "").strip()
     if not raw_text:
         return TelegramWebhookOut(ok=True, ignored=True, reason="empty_text")
 
     incoming_msg_id = tg_msg.get("message_id")
-    if isinstance(incoming_msg_id, int):
+    msg_id_int = incoming_msg_id if isinstance(incoming_msg_id, int) else None
+    expected_chat_id = settings.TELEGRAM_CHAT_ID.strip()
+    incoming_chat_id = str((tg_msg.get("chat") or {}).get("id", ""))
+    is_operator = bool(expected_chat_id) and incoming_chat_id == expected_chat_id
+
+    # Public Bible companion commands + operator console commands
+    if not is_edit and raw_text.startswith("/"):
+        handled = _handle_bot_command(db, incoming_chat_id, msg_id_int, raw_text, is_operator)
+        if handled:
+            return TelegramWebhookOut(ok=True, ignored=True, reason=f"command:{handled}")
+
+    if expected_chat_id and not is_operator:
+        return TelegramWebhookOut(ok=True, ignored=True, reason="chat_mismatch")
+
+    if msg_id_int is not None:
         existing = (
             db.query(ChatMessage)
-            .filter(ChatMessage.telegram_message_id == incoming_msg_id)
+            .filter(ChatMessage.telegram_message_id == msg_id_int)
             .first()
         )
         if existing is not None:
             if is_edit and existing.direction == "operator":
-                _, cleaned = _resolve_operator_target(db, tg_msg, raw_text)
+                _, cleaned, _ = _resolve_operator_target(db, tg_msg, raw_text)
                 existing.text = cleaned
                 db.commit()
                 db.refresh(existing)
             return TelegramWebhookOut(ok=True, message=_to_out(existing))
 
-    sid, reply_text = _resolve_operator_target(db, tg_msg, raw_text)
+    sid, reply_text, used_reply_cmd = _resolve_operator_target(db, tg_msg, raw_text)
     if sid is None:
         logger.warning("Telegram reply ignored: could not resolve session_id")
         return TelegramWebhookOut(ok=True, ignored=True, reason="session_unresolved")
@@ -276,6 +363,12 @@ def receive_telegram_reply(
     session = db.get(ChatSession, sid)
     if session is None:
         logger.warning(f"Telegram reply ignored: session={sid} not found")
+        if is_operator and used_reply_cmd:
+            send_telegram_html(
+                incoming_chat_id,
+                f"<i>Session not found:</i> <code>{sid}</code>",
+                reply_to_message_id=msg_id_int,
+            )
         return TelegramWebhookOut(ok=True, ignored=True, reason="session_not_found")
 
     now = _utcnow()
@@ -286,7 +379,7 @@ def receive_telegram_reply(
         source="operator",
         created_at=now,
         retracted=False,
-        telegram_message_id=incoming_msg_id if isinstance(incoming_msg_id, int) else None,
+        telegram_message_id=msg_id_int,
     )
     session.last_operator_reply_at = now
     db.add(msg)
@@ -297,14 +390,24 @@ def receive_telegram_reply(
         db.refresh(msg)
     except IntegrityError:
         db.rollback()
-        if isinstance(incoming_msg_id, int):
+        if msg_id_int is not None:
             existing = (
                 db.query(ChatMessage)
-                .filter(ChatMessage.telegram_message_id == incoming_msg_id)
+                .filter(ChatMessage.telegram_message_id == msg_id_int)
                 .first()
             )
             if existing is not None:
                 return TelegramWebhookOut(ok=True, message=_to_out(existing))
         raise
+
+    if is_operator and msg_id_int is not None:
+        if used_reply_cmd:
+            send_telegram_html(
+                incoming_chat_id,
+                f"✅ Delivered to session <code>{sid}</code>",
+                reply_to_message_id=msg_id_int,
+            )
+        else:
+            react_to_telegram_message(incoming_chat_id, msg_id_int, "👍")
 
     return TelegramWebhookOut(ok=True, message=_to_out(msg))

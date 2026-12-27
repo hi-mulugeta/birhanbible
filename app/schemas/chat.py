@@ -32,6 +32,9 @@ class VisitorMessageCreate(BaseModel):
     session_id: str
     text: str = Field(min_length=1, max_length=4000)
     email: Optional[str] = Field(default=None, max_length=255)
+    context_ref: Optional[str] = Field(default=None, max_length=200)
+    context_quote: Optional[str] = Field(default=None, max_length=1500)
+    page_url: Optional[str] = Field(default=None, max_length=500)
 
 
 class VisitorMessageOut(BaseModel):
