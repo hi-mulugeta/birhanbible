@@ -14,6 +14,7 @@ from app.models.liturgy import (
     FeastDay,
 )
 from app.models.audio import ChapterAudio
+from app.models.chat import ChatSession, ChatMessage
 
 __all__ = [
     "Translation",
@@ -41,4 +42,6 @@ __all__ = [
     "Prayer",
     "FeastDay",
     "ChapterAudio",
+    "ChatSession",
+    "ChatMessage",
 ]

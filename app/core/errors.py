@@ -29,12 +29,14 @@ def register_exception_handlers(app: FastAPI) -> None:
     async def http_exc(request: Request, exc: HTTPException):
         detail = exc.detail
         if isinstance(detail, dict):
+            code = detail.get("code", "http_error")
             am = detail.get("error_am", "")
             en = detail.get("error_en", str(detail))
         else:
+            code = "http_error"
             am = ""
             en = str(detail)
-        return _envelope(request, "http_error", am, en, exc.status_code)
+        return _envelope(request, code, am, en, exc.status_code)
 
     @app.exception_handler(RequestValidationError)
     async def validation_exc(request: Request, exc: RequestValidationError):

@@ -27,3 +27,6 @@ def setup_logging(level: str = "INFO") -> None:
     handler.setFormatter(JSONFormatter())
     root.addHandler(handler)
     root.setLevel(level)
+    # Prevent httpx INFO logs from leaking Telegram bot token in request URLs.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)

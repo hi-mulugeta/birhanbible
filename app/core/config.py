@@ -31,9 +31,21 @@ class Settings(BaseSettings):
     DEFAULT_LANGUAGE: str = "am"
     DEFAULT_TRANSLATION_CODE: str = "AMH1954"
 
+    # Telegram chat relay (backend-only — never expose to frontend/VITE_)
+    TELEGRAM_BOT_TOKEN: str = ""
+    TELEGRAM_CHAT_ID: str = ""
+    TELEGRAM_BOT_USERNAME: str = ""
+    TELEGRAM_WEBHOOK_SECRET: str = ""
+    FRONTEND_BASE_URL: str = "https://catena-bible-amharic.vercel.app"
+
     @property
     def cors_origins_list(self) -> list[str]:
-        return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
+        origins = [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
+        return origins
+
+    @property
+    def telegram_configured(self) -> bool:
+        return bool(self.TELEGRAM_BOT_TOKEN.strip() and self.TELEGRAM_CHAT_ID.strip())
 
 
 settings = Settings()
